@@ -58,7 +58,7 @@ public class RecService extends Service {
     String act = intent == null ? ACTION_LIVE : intent.getAction();
     Notification n = note(I18n.t("recOn"));
     if (Build.VERSION.SDK_INT >= 29) {
-      startForeground(42, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+      startForeground(42, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
     } else {
       startForeground(42, n);
     }

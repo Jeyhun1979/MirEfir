@@ -10,21 +10,36 @@ if (keystoreFile.exists()) keystoreFile.withInputStream { keystoreProps.load(it)
 
 android {
     namespace 'com.mirefir.nativedev'
-    compileSdk 35
+    compileSdk 36
     defaultConfig {
         // com.mirefir.app — как у 1.0.24, иначе установка поверх старой версии невозможна
         applicationId project.findProperty('appId') ?: 'com.mirefir.app'
         minSdk 24
-        targetSdk 35
-        versionCode 28 // у 1.0.26 было 27
-        versionName '1.0.27'
+        targetSdk 36
+        versionCode 30
+        versionName '1.0.28'
         ndk {
             abiFilters 'armeabi-v7a', 'arm64-v8a', 'x86_64'
         }
     }
+    flavorDimensions 'distribution'
+    productFlavors {
+        github {
+            dimension 'distribution'
+            buildConfigField 'boolean', 'ENABLE_SELF_UPDATE', 'true'
+        }
+        store {
+            dimension 'distribution'
+            buildConfigField 'boolean', 'ENABLE_SELF_UPDATE', 'false'
+        }
+    }
+    buildFeatures {
+        buildConfig true
+    }
     packaging {
         jniLibs {
-            useLegacyPackaging true
+            // несжатые .so + AGP 8.5.1+ выравнивают ZIP на 16 КБ (требование Google Play)
+            useLegacyPackaging false
         }
     }
     signingConfigs {
@@ -46,10 +61,15 @@ android {
             signingConfig signingConfigs.release
         }
     }
-    // Имя файла для GitHub-релиза: MirEfir-<версия>.apk (так его ищет автообновление)
+    // GitHub: MirEfir-<версия>-github.apk. Магазин: MirEfir-<версия>-store.apk — не класть в Releases.
     applicationVariants.all { variant ->
         if (variant.buildType.name == 'release') {
-            variant.outputs.all { outputFileName = "MirEfir-${variant.versionName}.apk" }
+            def store = variant.flavorName == 'store'
+            variant.outputs.all {
+                outputFileName = store
+                    ? "MirEfir-${variant.versionName}-store.apk"
+                    : "MirEfir-${variant.versionName}-github.apk"
+            }
         }
     }
     compileOptions {
@@ -63,8 +83,23 @@ android {
 
 // Релиз без ключа молча подписал бы APK не тем — лучше остановить сборку
 gradle.taskGraph.whenReady { graph ->
-    if (graph.allTasks.any { it.name == 'assembleRelease' || it.name == 'bundleRelease' } && !keystoreFile.exists()) {
+    def releaseTasks = ['assembleRelease', 'bundleRelease', 'assembleGithubRelease', 'assembleStoreRelease', 'bundleStoreRelease']
+    if (graph.allTasks.any { it.name in releaseTasks } && !keystoreFile.exists()) {
         throw new GradleException('Нет native/android/keystore.properties и app/mirefir-release.jks (резерв: MirEfir-release-key на рабочем столе)')
+    }
+}
+afterEvaluate {
+    def bundle = tasks.findByName('bundleStoreRelease')
+    if (bundle != null) {
+        bundle.doLast {
+            def ver = android.defaultConfig.versionName
+            def src = file("${buildDir}/outputs/bundle/storeRelease/app-store-release.aab")
+            def dest = file("${buildDir}/outputs/bundle/storeRelease/MirEfir-${ver}-store.aab")
+            if (src.exists()) {
+                dest.parentFile.mkdirs()
+                dest.bytes = src.bytes
+            }
+        }
     }
 }
 
@@ -79,9 +114,9 @@ dependencies {
     implementation 'com.googlecode.soundlibs:jlayer:1.0.1-1'
     implementation 'androidx.core:core:1.13.1'
     implementation 'androidx.documentfile:documentfile:1.0.1'
-    implementation('com.alphacephei:vosk-android:0.3.45') {
+    implementation('com.alphacephei:vosk-android:0.3.75') {
         exclude group: 'net.java.dev.jna', module: 'jna'
     }
-    /* JNA с нативной libjnidispatch.so для Android (aar), иначе Vosk не стартует: UnsatisfiedLinkError */
-    implementation 'net.java.dev.jna:jna:5.13.0@aar'
+    /* JNA 5.17+ : libjnidispatch.so с выравниванием 16 КБ. AAR, иначе Vosk — UnsatisfiedLinkError */
+    implementation 'net.java.dev.jna:jna:5.18.1@aar'
 }

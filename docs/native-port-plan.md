@@ -82,7 +82,7 @@ Linux не делаем. 32-бит Windows пока нет. Старая Chromiu
 
 - Windows как Cursor: «Обновить» / «Позже»; «Позже» ставит при следующем запуске или из «О программе». Android та же идея.
 - Боевой профиль подхватывает старый. Двух ярлыков не оставлять.
-- `src/` и `electron/` убраны (1.0.25). Setup собирает `native/windows/package.bat` (NSIS, `installer/mirefir.nsi`), APK — `native/android` (`assembleRelease`).
+- `src/` и `electron/` убраны (1.0.25). Setup собирает `native/windows/package.bat` (NSIS, `installer/mirefir.nsi`). APK GitHub — `native/android` (`assembleGithubRelease`), магазин — `assembleStoreRelease` / `bundleStoreRelease` (файлы `-store` в GitHub Releases не класть).
 - **Готово:** Обновить, без удаления, без повторного ввода ссылок.
 
 ## Порядок

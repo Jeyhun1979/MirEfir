@@ -34,6 +34,7 @@ final class Update {
   }
 
   void start() {
+    if (!BuildConfig.ENABLE_SELF_UPDATE) return;
     if (applyOnStart && hasFile()) {
       apply();
       return;
@@ -46,10 +47,12 @@ final class Update {
   }
 
   boolean hasFile() {
+    if (!BuildConfig.ENABLE_SELF_UPDATE) return false;
     return apk != null && apk.isFile() && apk.length() > 64 * 1024 && newer(version, App.VERSION);
   }
 
   void later() {
+    if (!BuildConfig.ENABLE_SELF_UPDATE) return;
     chips = false;
     applyOnStart = true;
     savePending();
@@ -57,11 +60,12 @@ final class Update {
   }
 
   boolean apply() {
+    if (!BuildConfig.ENABLE_SELF_UPDATE) return false;
     return applyFrom(ctx instanceof Activity ? (Activity) ctx : null);
   }
 
   boolean applyFrom(Activity act) {
-    if (!hasFile()) return false;
+    if (!BuildConfig.ENABLE_SELF_UPDATE || !hasFile()) return false;
     chips = false;
     try {
       if (Build.VERSION.SDK_INT >= 26) {
@@ -99,6 +103,7 @@ final class Update {
   }
 
   private void check() {
+    if (!BuildConfig.ENABLE_SELF_UPDATE) return;
     try { Thread.sleep(4000); } catch (InterruptedException ignored) {}
     if (hasFile()) return;
     String body = Http.get(App.GITHUB_API, "MirEfir-Updater", 20000, 2 * 1024 * 1024);
