@@ -44,9 +44,10 @@ final class Profile {
     String m3u = Util.read(file("playlist.m3u"));
     if (m3u != null) pl = M3u.parse(m3u);
     normalizeEpg();
-    resolveLists();
+    boolean upgraded = resolveLists();
     I18n.set(st.language);
     clamp();
+    if (upgraded) saveSettings();
   }
 
   void clamp() {
@@ -442,19 +443,68 @@ final class Profile {
     return st.playlists.isEmpty() ? "" : st.playlists.get(0).url;
   }
 
-  void resolveLists() {
+  private Refs.Index ix;
+  private List<Channel> ixPl;
+  private int ixSize = -1;
+  /** Для каждого видимого избранного канала (st.fav) — позиция его записи в st.favIds. */
+  private final List<Integer> favSlot = new ArrayList<>();
+
+  private Refs.Index index() {
+    if (ix == null || ixPl != pl || ixSize != pl.size()) {
+      ix = new Refs.Index(pl);
+      ixPl = pl;
+      ixSize = pl.size();
+    }
+    return ix;
+  }
+
+  /**
+   * Записи избранного хранятся целиком (st.favIds), а видимый список (st.fav) считается по ним заново.
+   * Запись, для которой канала сейчас нет в плейлисте, остаётся в списке и вернётся, когда канал появится.
+   * Найденные записи приводятся к полному виду (старый идентификатор {@code N-хеш} переписывается).
+   *
+   * @return true, если какая-то запись была переписана (настройки стоит сохранить)
+   */
+  boolean resolveLists() {
+    boolean changed = false;
+    Refs.Index x = index();
     st.fav.clear();
-    for (String id : st.favIds) {
-      int i = M3u.findId(pl, id);
-      if (i < 0) i = M3u.findName(pl, id);
-      if (i >= 0 && !st.fav.contains(i)) st.fav.add(i);
+    favSlot.clear();
+    for (int k = 0; k < st.favIds.size(); k++) {
+      String e = st.favIds.get(k);
+      int i = x.find(e);
+      if (i < 0) continue;
+      if (st.fav.contains(i)) { /* вторая запись на тот же канал: лишняя */
+        st.favIds.remove(k--);
+        changed = true;
+        continue;
+      }
+      st.fav.add(i);
+      favSlot.add(k);
+      String full = Refs.make(pl.get(i));
+      if (!full.equals(e)) {
+        st.favIds.set(k, full);
+        changed = true;
+      }
     }
     st.recent.clear();
-    for (String id : st.recentIds) {
-      int i = M3u.findId(pl, id);
-      if (i < 0) i = M3u.findName(pl, id);
-      if (i >= 0 && !st.recent.contains(i)) st.recent.add(i);
+    for (int k = 0; k < st.recentIds.size(); k++) {
+      String e = st.recentIds.get(k);
+      int i = x.find(e);
+      if (i < 0) continue;
+      if (st.recent.contains(i)) {
+        st.recentIds.remove(k--);
+        changed = true;
+        continue;
+      }
+      st.recent.add(i);
+      String full = Refs.make(pl.get(i));
+      if (!full.equals(e)) {
+        st.recentIds.set(k, full);
+        changed = true;
+      }
     }
+    return changed;
   }
 
   void rememberChannel(int index) {
@@ -462,28 +512,39 @@ final class Profile {
     Channel ch = pl.get(index);
     st.lastIndex = index;
     st.lastName = ch.name;
-    if (!st.recentIds.contains(ch.id)) {
-      st.recentIds.add(0, ch.id);
-      while (st.recentIds.size() > Limits.MAX_RECENT) st.recentIds.remove(st.recentIds.size() - 1);
-    } else {
-      st.recentIds.remove(ch.id);
-      st.recentIds.add(0, ch.id);
+    Refs.Index x = index();
+    for (int k = st.recentIds.size() - 1; k >= 0; k--) {
+      if (x.find(st.recentIds.get(k)) == index) st.recentIds.remove(k);
     }
+    st.recentIds.add(0, Refs.make(ch));
+    while (st.recentIds.size() > Limits.MAX_RECENT) st.recentIds.remove(st.recentIds.size() - 1);
     resolveLists();
     saveSessionLater();
   }
 
   void toggleFav(int index) {
     if (index < 0 || index >= pl.size()) return;
-    String id = pl.get(index).id;
-    if (st.favIds.contains(id)) st.favIds.remove(id);
-    else if (st.favIds.size() < Limits.MAX_FAV) st.favIds.add(id);
+    int pos = st.fav.indexOf(index);
+    if (pos >= 0 && pos < favSlot.size()) st.favIds.remove((int) favSlot.get(pos));
+    else if (st.favIds.size() < Limits.MAX_FAV) st.favIds.add(Refs.make(pl.get(index)));
     resolveLists();
     saveSettings();
   }
 
   boolean isFav(int index) {
-    return index >= 0 && index < pl.size() && st.favIds.contains(pl.get(index).id);
+    return index >= 0 && index < pl.size() && st.fav.contains(index);
+  }
+
+  /** Переставить видимый избранный канал pos на соседнюю позицию; возвращает его новую позицию или -1. */
+  int moveFav(int pos, int dir) {
+    int to = pos + dir;
+    if (pos < 0 || to < 0 || pos >= favSlot.size() || to >= favSlot.size()) return -1;
+    int a = favSlot.get(pos), b = favSlot.get(to);
+    String t = st.favIds.get(a);
+    st.favIds.set(a, st.favIds.get(b));
+    st.favIds.set(b, t);
+    resolveLists();
+    return to;
   }
 
   void toggleHidden(String name) {
@@ -635,10 +696,13 @@ final class Profile {
       o.put("playlists", src.getJSONArray("playlists"));
       o.put("epgSources", src.getJSONArray("epgSources"));
       o.put("activePlaylistId", st.activePl);
+      /* «favorites» — имена (для чтения на Windows и старыми версиями), «favoriteIds» — полные записи */
       JSONArray fav = new JSONArray();
-      for (String id : st.favIds) {
-        int i = M3u.findId(pl, id);
-        fav.put(i >= 0 && i < pl.size() ? pl.get(i).name : id);
+      Refs.Index x = index();
+      for (String e : st.favIds) {
+        int i = x.find(e);
+        String name = i >= 0 ? pl.get(i).name : Refs.nameOf(e);
+        if (name != null && !name.isEmpty()) fav.put(name);
       }
       o.put("favorites", fav);
       o.put("favoriteIds", jsonStr(st.favIds));
@@ -673,34 +737,58 @@ final class Profile {
         if (st.playlists.isEmpty()) applyLinks(inner.optJSONArray("playlists"), st.playlists, false);
         if (st.epgSrc.isEmpty()) applyLinks(inner.optJSONArray("epgSources"), st.epgSrc, true);
       }
+      JSONArray topFav = o.optJSONArray("favoriteIds");
+      if (topFav != null && topFav.length() > 0) fillStr(topFav, st.favIds);
+      /* Текст плейлиста из копии берём, только если в нём есть каналы (копия с Windows раньше теряла переводы строк) */
+      boolean fresh = false;
       String text = o.optString("playlistText", "");
       if (!text.isEmpty()) {
-        Util.write(file("playlist.m3u"), text);
-        pl = M3u.parse(text);
+        List<Channel> parsed = M3u.parse(text);
+        if (!parsed.isEmpty()) {
+          Util.write(file("playlist.m3u"), text);
+          pl = parsed;
+          fresh = true;
+        }
       }
       JSONObject session = o.optJSONObject("session");
       if (session != null) applySession(session.toString());
+      /* Имена из копии применяем только когда плейлист уже загружен: иначе нечего искать */
+      if (!fresh) {
+        String url = activeUrl();
+        if (url != null && !url.isEmpty() && !"local".equals(url)) fetchPlaylist(url);
+      }
       JSONArray favNames = o.optJSONArray("favorites");
       if (favNames != null) {
-        for (int i = 0; i < favNames.length(); i++) {
-          String v = favNames.optString(i, "");
+        Refs.Index x = index();
+        java.util.HashSet<Integer> have = new java.util.HashSet<>();
+        for (String e : st.favIds) {
+          int i = x.find(e);
+          if (i >= 0) have.add(i);
+        }
+        for (int k = 0; k < favNames.length(); k++) {
+          String v = favNames.optString(k, "");
           if (v.isEmpty()) continue;
-          int idx = M3u.findId(pl, v);
-          if (idx < 0) idx = M3u.findName(pl, v);
-          if (idx >= 0 && !st.favIds.contains(pl.get(idx).id)) st.favIds.add(pl.get(idx).id);
+          if (Refs.isLegacyId(v)) {
+            int i = x.find(v);
+            if (i >= 0 && have.add(i)) st.favIds.add(Refs.make(pl.get(i)));
+            continue;
+          }
+          int i = x.findName(v);
+          if (i >= 0) {
+            if (have.add(i)) st.favIds.add(Refs.make(pl.get(i)));
+          } else {
+            String e = Refs.ofName(v);
+            if (!st.favIds.contains(e)) st.favIds.add(e);
+          }
         }
       }
     } catch (Exception ignored) {}
     clamp();
     normalizeEpg();
+    resolveLists();
     saveSettings();
     saveSources();
     saveSession();
-    if (pl.isEmpty()) {
-      String url = activeUrl();
-      if (url != null && !url.isEmpty() && !"local".equals(url)) fetchPlaylist(url);
-    }
-    resolveLists();
     return !pl.isEmpty() || !st.playlists.isEmpty();
   }
 

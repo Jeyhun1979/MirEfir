@@ -38,6 +38,7 @@ import androidx.media3.exoplayer.mediacodec.MediaCodecSelector;
 import androidx.media3.exoplayer.source.BehindLiveWindowException;
 import androidx.media3.exoplayer.source.MediaSource;
 import androidx.media3.exoplayer.source.ProgressiveMediaSource;
+import androidx.media3.exoplayer.upstream.DefaultAllocator;
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector;
 import androidx.media3.extractor.DefaultExtractorsFactory;
 import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory;
@@ -150,10 +151,7 @@ final class PlayerEngine implements Player.Listener {
         .build());
     selector = tracks;
     int readMs = st.bufferSec >= 30 ? 2000 : 1000;
-    DefaultLoadControl lc = new DefaultLoadControl.Builder()
-        .setBufferDurationsMs(3000, 8000, Math.min(800, readMs), 1500)
-        .setTargetBufferBytes(8 * 1024 * 1024)
-        .build();
+    DefaultLoadControl lc = new FlexLoad(Math.min(800, readMs));
     player = new ExoPlayer.Builder(ctx, rf).setLoadControl(lc).setTrackSelector(tracks).build();
     try { player.setForegroundMode(true); } catch (Exception ignored) {}
     player.setVideoSurfaceView(surface);
@@ -165,6 +163,26 @@ final class PlayerEngine implements Player.Listener {
     applyAspect();
     applyAudioLang();
     restoreSysVol(sys);
+  }
+
+  /** Архив качается с сервера быстрее реального времени, поэтому ему нужен запас побольше, чем прямому эфиру. */
+  private volatile boolean longBuffer;
+
+  /**
+   * Прямой эфир: запас до 8 с, как и раньше (короткий старт, мало памяти). Архив: до 30 с и до 24 МБ,
+   * чтобы редкая медленная отдача сервера не останавливала картинку. Старт воспроизведения от этого не меняется.
+   */
+  private final class FlexLoad extends DefaultLoadControl {
+    FlexLoad(int forPlaybackMs) {
+      super(new DefaultAllocator(true, C.DEFAULT_BUFFER_SEGMENT_SIZE), 10000, 30000, forPlaybackMs, 1500,
+          24 * 1024 * 1024, false, 0, false);
+    }
+
+    @Override
+    public boolean shouldContinueLoading(androidx.media3.exoplayer.LoadControl.Parameters p) {
+      if (!super.shouldContinueLoading(p)) return false;
+      return longBuffer || p.bufferedDurationUs < 8_000_000L;
+    }
   }
 
   void applySettings() {
@@ -216,6 +234,7 @@ final class PlayerEngine implements Player.Listener {
     if (index >= 0 && changed) prev = index;
     index = i;
     archive = false;
+    longBuffer = false;
     playingFile = false;
     fromRecs = false;
     Channel ch = profile.pl.get(i);
@@ -249,6 +268,7 @@ final class PlayerEngine implements Player.Listener {
     if (index >= 0 && index != i) prev = index;
     index = i;
     archive = true;
+    longBuffer = true;
     originS = start;
     originE = end > start ? end : start + 3600_000L;
     playS = playAt > 0 ? playAt : start;
@@ -429,6 +449,8 @@ final class PlayerEngine implements Player.Listener {
       stall = 0;
       loading = false;
       if (!archive && !playingFile) loadCurrent();
+      /* архив кончился раньше передачи (сервер оборвал список) — продолжаем с этого места */
+      else if (archive && !archiveRecover()) archiveUnavailable();
     }
   }
 
@@ -504,13 +526,7 @@ final class PlayerEngine implements Player.Listener {
   @Override
   public void onPlayerError(PlaybackException error) {
     if (archive) {
-      if (urlI + 1 < urls.size()) {
-        urlI++;
-        h.removeCallbacks(loadRun);
-        h.postDelayed(loadRun, 200);
-        return;
-      }
-      archiveUnavailable();
+      if (!archiveRecover()) archiveUnavailable();
       return;
     }
     if (player != null && (error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW
@@ -542,6 +558,43 @@ final class PlayerEngine implements Player.Listener {
     urlI = 0;
     h.removeCallbacks(loadRun);
     h.postDelayed(loadRun, net ? 800 : 1200);
+  }
+
+  /**
+   * Архив оборвался (ошибка, остановка без ошибки или поток закончился раньше передачи).
+   * Если поток уже играл — тихо запускаем его заново с того же места (ссылки строятся от текущей минуты).
+   * Если не сыграл ничего — эта ссылка не годится, берём следующую. true — перезапуск назначен.
+   */
+  private boolean archiveRecover() {
+    if (player == null || profile == null || index < 0 || index >= profile.pl.size() || urls.isEmpty()) return false;
+    h.removeCallbacks(loadRun);
+    long played = Math.max(0, player.getCurrentPosition());
+    long at = playS + played;
+    if (played >= 3000) {
+      if (at >= originE - 15000) {
+        loading = false;
+        stall = 0;
+        return true;
+      }
+      List<String> fresh = Catchup.urls(profile.pl.get(index), at, originE);
+      if (!fresh.isEmpty()) {
+        urls = new ArrayList<>(fresh);
+        if (urlI >= urls.size()) urlI = 0;
+      }
+      playS = at;
+      loading = true;
+      stall = 0;
+      h.postDelayed(loadRun, 300);
+      return true;
+    }
+    if (urlI + 1 < urls.size()) {
+      urlI++;
+      loading = true;
+      stall = 0;
+      h.postDelayed(loadRun, 200);
+      return true;
+    }
+    return false;
   }
 
   private void archiveUnavailable() {
@@ -577,7 +630,20 @@ final class PlayerEngine implements Player.Listener {
     h.postDelayed(tick, 400);
     if (player == null) return;
     if (archive) {
-      if (!loading) return;
+      if (!loading) {
+        /* уже играло и встало без ошибки: через 15 с тихо продолжаем с этого места */
+        if (!player.getPlayWhenReady() || player.isPlaying()
+            || player.getPlaybackState() == Player.STATE_ENDED) {
+          stall = 0;
+          return;
+        }
+        stall += 400;
+        if (stall >= 15000) {
+          stall = 0;
+          if (!archiveRecover()) archiveUnavailable();
+        }
+        return;
+      }
       stall += 400;
       if (stall >= 12000) {
         stall = 0;

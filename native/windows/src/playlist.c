@@ -196,16 +196,24 @@ static void to_base36(unsigned v, char *out) {
   out[n] = 0;
 }
 
-static void make_channel_id(int index1, const char *url, const char *name, char *out, int max) {
+/* Хеш строки в base36 (как в Android M3u.hash36 и в суффиксе старого идентификатора). */
+static void hash36(const char *a, const char *b, char *out, int max) {
   char src[MAX_URL + MAX_NAME];
-  snprintf(src, sizeof src, "%s%s", url ? url : "", name ? name : "");
+  snprintf(src, sizeof src, "%s%s", a ? a : "", b ? b : "");
   wchar_t w[4096];
   utf8_to_wide(src, w, 4096);
-  int32_t h = 0;
-  for (int i = 0; w[i]; i++) h = (h << 5) - h + (uint16_t)w[i];
+  uint32_t uh = 0;
+  for (int i = 0; w[i]; i++) uh = (uh << 5) - uh + (uint16_t)w[i];
+  int32_t h = (int32_t)uh;
   unsigned v = (h < 0) ? (h == (int32_t)0x80000000 ? 0x80000000u : (unsigned)(-h)) : (unsigned)h;
   char b36[24];
   to_base36(v, b36);
+  snprintf(out, max, "%s", b36);
+}
+
+static void make_channel_id(int index1, const char *url, const char *name, char *out, int max) {
+  char b36[24];
+  hash36(url, name, b36, (int)sizeof b36);
   snprintf(out, max, "%d-%s", index1, b36);
 }
 
@@ -355,6 +363,8 @@ int playlist_parse(Playlist *pl, const char *text) {
       continue;
     }
     make_channel_id(pl->count + 1, pending.url, pending.tvg_name[0] ? pending.tvg_name : pending.name, pending.id, MAX_ID);
+    hash36(pending.url, pending.tvg_name[0] ? pending.tvg_name : pending.name, pending.key, (int)sizeof pending.key);
+    hash36(pending.url, NULL, pending.ukey, (int)sizeof pending.ukey);
     add_channel(pl, &pending);
     ua[0] = 0;
     ref[0] = 0;

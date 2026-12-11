@@ -1523,6 +1523,7 @@ static void apply_playlist(int i) {
     InvalidateRect(g_menu, NULL, FALSE);
     UpdateWindow(g_menu);
   }
+  profile_remember_lists(g_st, g_pl);
   if (!profile_fetch_playlist(g_pl, g_st->playlists[i].url)) {
     set_note(i18n("plFail"));
     return;
@@ -6070,14 +6071,14 @@ void shell_tick(void) {
     if (g_menu) InvalidateRect(g_menu, NULL, FALSE);
   }
   if (g_st && g_pl) {
-    int force = g_pl_boot_fetch;
-    if (profile_playlist_refresh_start(g_st, force) || force) g_pl_boot_fetch = 0;
     char name[MAX_NAME] = {0}, url[MAX_URL] = {0};
     int cur = player_current_index();
     if (cur >= 0 && cur < g_pl->count) {
       snprintf(name, MAX_NAME, "%s", g_pl->items[cur].name);
       snprintf(url, MAX_URL, "%s", g_pl->items[cur].url);
     }
+    /* пока старый плейлист ещё в памяти: избранное и недавние запоминаем записями, потом подменяем плейлист */
+    if (profile_playlist_refresh_pending()) profile_remember_lists(g_st, g_pl);
     int r = profile_playlist_refresh_take(g_pl);
     if (r != 0) {
       profile_mark_playlist_fetched(g_st);
@@ -6100,6 +6101,9 @@ void shell_tick(void) {
       epg_start(g_pl, g_st);
       later(i18n_u("plUpdated"));
     }
+    /* новую загрузку запускаем только после обработки результата прошлой, иначе она сбрасывает готовый флаг */
+    int force = g_pl_boot_fetch;
+    if (profile_playlist_refresh_start(g_st, force) || force) g_pl_boot_fetch = 0;
   }
 }
 

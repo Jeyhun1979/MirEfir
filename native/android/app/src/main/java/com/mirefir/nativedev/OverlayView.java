@@ -287,7 +287,7 @@ final class OverlayView extends View {
       H_MVBAR = 16, H_PIN = 17, H_EXIT = 18, H_SETUP = 19, H_SHARE = 20, H_ASK = 21, H_CHM = 22, H_PAD = 23,
       H_BAR = 24, H_BURGER = 25, H_BURGER_ITEM = 26, H_CHIP_UP = 27, H_CHIP_LATER = 28, H_PASTE = 29,
       H_COPY = 30, H_FIELD = 31, H_URL_OK = 32, H_GDET = 33, H_CRUMB_BACK = 34, H_CRUMB = 35,
-      H_MIC = 36;
+      H_MIC = 36, H_FAVUP = 37, H_FAVDN = 38, H_FAVOK = 39, H_FAVNO = 40;
   /** Пункты списка «бургер»: коды кнопок pad; 100 — субтитры. */
   static final int[] BURGER = {0, 1, 2, 6, 7, 100, 8, 9};
   static final int BURGER_AUDIO = 7, BURGER_SUB = 100;
@@ -1785,7 +1785,8 @@ final class OverlayView extends View {
     }
     if (showDays) drawGuideDays(c, h, px + pw, dw, narrow ? y0 : dp(40), !narrow);
     if (showDesc) drawGuideDesc(c, w, h, now, detW, narrow ? y0 + dp(8) : dp(48));
-    if (favMoving) {
+    if (favMoving && Ui.touch()) drawFavMoveBar(c, w, h);
+    else if (favMoving) {
       text.setTextSize(ts(14));
       text.setColor(Color.WHITE);
       String hm = I18n.t("favMoveHint");
@@ -1794,6 +1795,45 @@ final class OverlayView extends View {
       rr(c, dp(16), h - dp(48), dp(16) + tw, h - dp(12), dp(8));
       c.drawText(hm, dp(28), h - dp(24), text);
     }
+  }
+
+  /** Перемещение избранного пальцем: панель ▲ ▼ «Готово» ✕ внизу экрана. Тап по каналу выбирает, какой двигать. */
+  private void drawFavMoveBar(Canvas c, int w, int h) {
+    float bh = dp(52), gap = dp(8), sq = dp(60);
+    String ok = I18n.t("favMoveDone");
+    text.setTextSize(ts(16));
+    float okW = Math.max(dp(110), text.measureText(ok) + dp(32));
+    float total = sq * 3 + okW + gap * 3;
+    float avail = w - dp(16);
+    float k = total > avail ? avail / total : 1f;
+    float x = (w - total * k) / 2f;
+    float y = h - bh - dp(12);
+    float pad = dp(8);
+    fill.setColor(Color.argb(235, 0, 0, 0));
+    rr(c, x - pad, y - pad, x + total * k + pad, y + bh + pad, dp(14));
+    hit(x - pad, y - pad, x + total * k + pad, y + bh + pad, H_PANEL, 0);
+    RectF b = new RectF();
+    b.set(x, y, x + sq * k, y + bh);
+    drawFavBtn(c, b, "▲", pressKind == H_FAVUP, false);
+    hit(b, H_FAVUP, 0);
+    x += (sq + gap) * k;
+    b.set(x, y, x + sq * k, y + bh);
+    drawFavBtn(c, b, "▼", pressKind == H_FAVDN, false);
+    hit(b, H_FAVDN, 0);
+    x += (sq + gap) * k;
+    b.set(x, y, x + okW * k, y + bh);
+    drawFavBtn(c, b, ok, pressKind == H_FAVOK, true);
+    hit(b, H_FAVOK, 0);
+    x += (okW + gap) * k;
+    b.set(x, y, x + sq * k, y + bh);
+    drawFavBtn(c, b, "✕", pressKind == H_FAVNO, false);
+    hit(b, H_FAVNO, 0);
+  }
+
+  private void drawFavBtn(Canvas c, RectF b, String lab, boolean pressed, boolean primary) {
+    fill.setColor(pressed ? Color.WHITE : primary ? accent() : Color.rgb(44, 52, 68));
+    c.drawRoundRect(b, dp(10), dp(10), fill);
+    drawFit(c, lab, b.centerX(), b.centerY(), b.width() - dp(10), ts(20), pressed ? Color.BLACK : Color.WHITE);
   }
 
   private void drawGuideDays(Canvas c, int h, float x, float dw, float dy, boolean title) {
@@ -3942,6 +3982,8 @@ final class OverlayView extends View {
 
   void onHeard(String text, int channel, boolean zap) {
     voiceNote = "";
+    /* голосом нашли — клавиатура не нужна, список каналов должен быть виден целиком */
+    if (host != null && imeH > 0 && mode == SEARCH) host.kbHide();
     if (mvPick != 0) {
       if (zap && channel >= 0) {
         applyMvPick(channel);
@@ -4254,7 +4296,7 @@ final class OverlayView extends View {
     favMoving = true;
     int idPos = profile.st.fav.indexOf(ch);
     if (idPos >= 0) chI = idPos;
-    note(I18n.t("favMoveHint"), 2000);
+    note(I18n.t(Ui.touch() ? "favMoveTouch" : "favMoveHint"), 2600);
     setMode(GUIDE);
   }
 
@@ -4280,16 +4322,9 @@ final class OverlayView extends View {
   }
 
   private void moveFav(int dir) {
-    List<String> ids = profile.st.favIds;
-    if (ids.size() < 2) return;
-    int i = chI;
-    int j = i + dir;
-    if (j < 0 || j >= ids.size()) return;
-    String a = ids.get(i);
-    ids.set(i, ids.get(j));
-    ids.set(j, a);
+    int j = profile.moveFav(chI, dir);
+    if (j < 0) return;
     chI = j;
-    profile.resolveLists();
     fillGroup();
     invalidate();
   }
@@ -4921,8 +4956,19 @@ final class OverlayView extends View {
     boolean subHold = (downKind == H_PAD && downIdx == 7)
         || (downKind == H_BURGER_ITEM && downIdx >= 0 && downIdx < BURGER.length && BURGER[downIdx] == BURGER_AUDIO);
     if (subHold || (mode == LIVE && downKind == 0)) postDelayed(longRun, 550);
+    if (mode == GUIDE && favMoving && (downKind == H_FAVUP || downKind == H_FAVDN)) postDelayed(favRepeat, 450);
     invalidate();
   }
+
+  /** Удержание ▲ / ▼ при перемещении избранного: канал идёт вверх или вниз сам, пока палец на кнопке. */
+  private final Runnable favRepeat = new Runnable() {
+    @Override public void run() {
+      if (!touching || dragging || !favMoving || (downKind != H_FAVUP && downKind != H_FAVDN)) return;
+      longFired = true;
+      moveFav(downKind == H_FAVUP ? -1 : 1);
+      postDelayed(this, 110);
+    }
+  };
 
   private void touchMove(MotionEvent ev) {
     if (!touching) return;
@@ -4939,6 +4985,7 @@ final class OverlayView extends View {
       }
       dragging = true;
       removeCallbacks(longRun);
+      removeCallbacks(favRepeat);
       if (gesture != G_SCRUB) {
         if (dragList != null && Math.abs(dy) >= Math.abs(dx)) gesture = G_SCROLL;
         else if ((mode == LIVE && downKind == 0) || (mode == PAD && (downKind == 0 || downKind == H_PANEL))) gesture = G_SWIPE;
@@ -4960,6 +5007,7 @@ final class OverlayView extends View {
   private void touchUp(MotionEvent ev) {
     if (!touching) return;
     removeCallbacks(longRun);
+    removeCallbacks(favRepeat);
     touching = false;
     pressKind = 0;
     if (vt != null) vt.addMovement(ev);
@@ -4997,6 +5045,7 @@ final class OverlayView extends View {
 
   private void cancelTouch() {
     removeCallbacks(longRun);
+    removeCallbacks(favRepeat);
     touching = false;
     dragging = false;
     scrubbing = false;
@@ -5147,6 +5196,14 @@ final class OverlayView extends View {
         } else if (k == 0) setMode(MENU);
         break;
       case GUIDE:
+        if (favMoving) {
+          if (k == H_FAVUP) moveFav(-1);
+          else if (k == H_FAVDN) moveFav(1);
+          else if (k == H_FAVOK) commitFavMove();
+          else if (k == H_FAVNO) cancelFavMove();
+          else if (k == H_GCH && i >= 0 && i < inGroup.size()) { chI = i; lChan.lastSel = i; invalidate(); }
+          break;
+        }
         if (chmOn) {
           if (k == H_CHM) { chmI = i; runChMenu(); }
           else if (k == 0) closeChMenu();
@@ -5536,8 +5593,8 @@ final class OverlayView extends View {
     }
     if (host == null) return;
     if (textMode()) {
-      if (Ui.touch() && !kbSuppress && old != mode) host.kbShow(currentText(), kbKind(), true);
-      else if (old != mode) host.kbShow(currentText(), kbKind(), false);
+      /* поиск (в т.ч. после «Голос») клавиатуру сам не открывает: только тап по полю; редакторы ссылок на экране с касаниями — сразу */
+      if (old != mode) host.kbShow(currentText(), kbKind(), Ui.touch() && !kbSuppress && mode == URL);
     } else if (old == SEARCH || old == URL) {
       host.kbHide();
     }

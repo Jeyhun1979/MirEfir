@@ -27,6 +27,9 @@ final class Channel {
   String family = "";
   String group = "";
   String id = "";
+  /** Хеш url+имя (без номера в плейлисте) и хеш одного url: стабильные ключи для избранного. */
+  String key = "";
+  String ukey = "";
   String tvgId = "";
   String tvgName = "";
   String catchup = "";

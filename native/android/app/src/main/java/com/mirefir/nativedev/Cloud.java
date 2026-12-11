@@ -165,10 +165,8 @@ final class Cloud {
           String item = fArr.optString(i, "");
           if (item.isEmpty()) continue;
           int idx = M3u.findName(p.pl, item);
-          if (idx < 0) idx = M3u.findId(p.pl, item);
-          if (idx < 0) continue;
-          String id = p.pl.get(idx).id;
-          if (!p.st.favIds.contains(id)) p.st.favIds.add(id);
+          String e = idx >= 0 ? Refs.make(p.pl.get(idx)) : Refs.ofName(item);
+          if (!p.st.favIds.contains(e)) p.st.favIds.add(e);
         }
         p.resolveLists();
       }

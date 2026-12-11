@@ -338,12 +338,12 @@ static void on_locked(const char *s, void *u) {
 static void on_fav_id(const char *s, void *u) {
   Settings *st = (Settings *)u;
   if (!st || !s || !s[0] || st->fav_id_n >= MAX_FAV) return;
-  snprintf(st->fav_id[st->fav_id_n++], MAX_ID, "%s", s);
+  snprintf(st->fav_id[st->fav_id_n++], MAX_FAVKEY, "%s", s);
 }
 static void on_recent_id(const char *s, void *u) {
   Settings *st = (Settings *)u;
   if (!st || !s || !s[0] || st->recent_id_n >= MAX_RECENT) return;
-  snprintf(st->recent_id[st->recent_id_n++], MAX_ID, "%s", s);
+  snprintf(st->recent_id[st->recent_id_n++], MAX_FAVKEY, "%s", s);
 }
 static void on_cloud_pl(const char *s, void *u) {
   if (s && u) sources_add_playlist((Settings *)u, s);
@@ -516,23 +516,140 @@ typedef struct {
   Settings *st;
 } ListCtx;
 
-static void on_favorite(const char *id, void *u) {
-  ListCtx *c = (ListCtx *)u;
-  if (!c || !c->pl || !c->st || !id || !id[0]) return;
-  if (c->st->fav_n >= MAX_FAV) return;
-  int found = -1;
-  for (int i = 0; i < c->pl->count; i++) {
-    if (strcmp(c->pl->items[i].id, id) == 0) {
-      found = i;
-      break;
+/* ---- Ссылки на каналы (избранное, недавние) ----
+   Запись: "хеш(url+имя)|хеш(url)|имя|группа". Номера канала в плейлисте в ней нет, поэтому вставка каналов
+   у провайдера её не ломает. Поиск: хеш url+имя -> хеш url -> имя+группа -> имя. Старый идентификатор "N-хеш"
+   читается по хешу; строка без '|' — имя канала. Тот же формат и порядок поиска на Android (Refs.java).
+   Главный список — st->fav_id (записи не пропадают, если канала сейчас нет в плейлисте);
+   st->fav — видимое избранное (индексы в плейлисте), его считает profile_restore_lists. */
+enum { REF_NAME = 64, REF_GROUP = 32 };
+
+typedef struct {
+  char h[16], u[16], n[REF_NAME * 3 + 4], g[REF_GROUP * 3 + 4];
+} FavRef;
+
+static void ref_clean(const char *in, char *out, int max_chars, int max_bytes) {
+  int o = 0, chars = 0;
+  for (int i = 0; in && in[i]; i++) {
+    unsigned char c = (unsigned char)in[i];
+    if ((c & 0xC0) != 0x80) {
+      if (chars >= max_chars) break;
+      chars++;
+    }
+    if (o >= max_bytes - 1) break;
+    out[o++] = c == '|' ? '/' : c < 32 ? ' ' : (char)c;
+  }
+  out[o] = 0;
+}
+
+static int ref_legacy_id(const char *s) {
+  int i = 0;
+  while (s[i] >= '0' && s[i] <= '9') i++;
+  if (!i || s[i] != '-' || !s[i + 1]) return 0;
+  for (const char *h = s + i + 1; *h; h++) {
+    if (!((*h >= '0' && *h <= '9') || (*h >= 'a' && *h <= 'z'))) return 0;
+  }
+  return 1;
+}
+
+static void ref_parse(const char *e, FavRef *r) {
+  memset(r, 0, sizeof *r);
+  if (!e || !e[0]) return;
+  if (!strchr(e, '|')) {
+    if (ref_legacy_id(e)) snprintf(r->h, sizeof r->h, "%s", strchr(e, '-') + 1);
+    else ref_clean(e, r->n, REF_NAME, (int)sizeof r->n);
+    return;
+  }
+  char *dst[4] = {r->h, r->u, r->n, r->g};
+  int cap[4] = {(int)sizeof r->h, (int)sizeof r->u, (int)sizeof r->n, (int)sizeof r->g};
+  const char *p = e;
+  for (int f = 0; f < 4 && p; f++) {
+    const char *bar = strchr(p, '|');
+    int len = bar ? (int)(bar - p) : (int)strlen(p);
+    if (len > cap[f] - 1) len = cap[f] - 1;
+    memcpy(dst[f], p, (size_t)len);
+    dst[f][len] = 0;
+    p = bar ? bar + 1 : NULL;
+  }
+}
+
+static void ref_make(const Channel *c, char *out, int max) {
+  char n[REF_NAME * 3 + 4], g[REF_GROUP * 3 + 4];
+  ref_clean(c->name, n, REF_NAME, (int)sizeof n);
+  ref_clean(c->group, g, REF_GROUP, (int)sizeof g);
+  snprintf(out, (size_t)max, "%s|%s|%s|%s", c->key, c->ukey, n, g);
+}
+
+static int ref_text_eq(const char *clean_txt, const char *raw, int max_chars, int max_bytes) {
+  unsigned char f = (unsigned char)raw[0];
+  char first = f == '|' ? '/' : f < 32 ? ' ' : (char)f;
+  if (first != clean_txt[0]) return 0;
+  char tmp[REF_NAME * 3 + 4];
+  ref_clean(raw, tmp, max_chars, max_bytes < (int)sizeof tmp ? max_bytes : (int)sizeof tmp);
+  return strcmp(tmp, clean_txt) == 0;
+}
+
+static int ref_find(const Playlist *pl, const FavRef *r) {
+  if (!pl || pl->count < 1) return -1;
+  if (r->h[0]) {
+    for (int i = 0; i < pl->count; i++) {
+      if (strcmp(pl->items[i].key, r->h) == 0) return i;
     }
   }
-  if (found < 0) found = playlist_find_name(c->pl, id);
-  if (found < 0) return;
-  for (int i = 0; i < c->st->fav_n; i++) {
-    if (c->st->fav[i] == found) return;
+  if (r->u[0]) {
+    for (int i = 0; i < pl->count; i++) {
+      if (strcmp(pl->items[i].ukey, r->u) == 0) return i;
+    }
   }
-  c->st->fav[c->st->fav_n++] = found;
+  if (r->n[0]) {
+    if (r->g[0]) {
+      for (int i = 0; i < pl->count; i++) {
+        if (ref_text_eq(r->n, pl->items[i].name, REF_NAME, (int)sizeof r->n) &&
+            ref_text_eq(r->g, pl->items[i].group, REF_GROUP, (int)sizeof r->g))
+          return i;
+      }
+    }
+    for (int i = 0; i < pl->count; i++) {
+      if (ref_text_eq(r->n, pl->items[i].name, REF_NAME, (int)sizeof r->n)) return i;
+    }
+  }
+  return -1;
+}
+
+typedef struct {
+  Settings *st;
+  const Playlist *pl;
+  int have[MAX_FAV];
+  int have_n;
+} NameCtx;
+
+static int name_have(const NameCtx *c, int idx) {
+  for (int i = 0; i < c->have_n; i++) {
+    if (c->have[i] == idx) return 1;
+  }
+  return 0;
+}
+
+/* Имя из списка "favorites" копии: добавить запись, если такого канала в избранном ещё нет. */
+static void on_fav_name(const char *name, void *u) {
+  NameCtx *c = (NameCtx *)u;
+  if (!c || !c->st || !name || !name[0] || c->st->fav_id_n >= MAX_FAV) return;
+  FavRef r;
+  ref_parse(name, &r);
+  int idx = ref_find(c->pl, &r);
+  if (idx >= 0) {
+    if (name_have(c, idx)) return;
+    ref_make(&c->pl->items[idx], c->st->fav_id[c->st->fav_id_n++], MAX_FAVKEY);
+    if (c->have_n < MAX_FAV) c->have[c->have_n++] = idx;
+    return;
+  }
+  if (r.h[0] || !r.n[0]) return; /* старый идентификатор без канала: он уже есть в favoriteIds */
+  char e[MAX_FAVKEY];
+  snprintf(e, sizeof e, "||%s|", r.n);
+  for (int i = 0; i < c->st->fav_id_n; i++) {
+    if (strcmp(c->st->fav_id[i], e) == 0) return;
+  }
+  snprintf(c->st->fav_id[c->st->fav_id_n++], MAX_FAVKEY, "%s", e);
 }
 
 static void on_history(const char *item, void *u) {
@@ -565,10 +682,34 @@ static void parse_lists(const char *json, Settings *st, Playlist *pl) {
   ListCtx ctx = {pl, st};
   st->fav_n = 0;
   st->recent_n = 0;
-  json_array_strings(json_value_of(json, "favorites"), on_favorite, &ctx);
-  if (!st->fav_n) json_array_strings(json_value_of(json, "favoriteIds"), on_favorite, &ctx);
+  /* главный список: записи favoriteIds копии (в корне, иначе в settings); затем имена из favorites, которых там нет */
   const char *settings = json_value_of(json, "settings");
-  if (!st->fav_n && settings) json_array_strings(json_value_of(settings, "favoriteIds"), on_favorite, &ctx);
+  const char *ids = json_value_of(json, "favoriteIds");
+  int cnt = 0;
+  if (ids) {
+    st->fav_id_n = 0;
+    cnt = json_array_strings(ids, on_fav_id, st);
+  }
+  if (!cnt && settings) {
+    ids = json_value_of(settings, "favoriteIds");
+    if (ids) {
+      st->fav_id_n = 0;
+      json_array_strings(ids, on_fav_id, st);
+    }
+  }
+  NameCtx *nc = (NameCtx *)calloc(1, sizeof *nc);
+  if (nc) {
+    nc->st = st;
+    nc->pl = pl;
+    for (int j = 0; j < st->fav_id_n && nc->have_n < MAX_FAV; j++) {
+      FavRef r;
+      ref_parse(st->fav_id[j], &r);
+      int idx = ref_find(pl, &r);
+      if (idx >= 0) nc->have[nc->have_n++] = idx;
+    }
+    json_array_strings(json_value_of(json, "favorites"), on_fav_name, nc);
+    free(nc);
+  }
   json_array_each(json_value_of(json, "history"), on_history, &ctx);
 }
 
@@ -695,7 +836,9 @@ int profile_load(Settings *st, Playlist *pl) {
 
   swprintf(path, MAX_PATH, L"%s\\settings.json", native_dir);
   char *prefs = read_file_utf8(path, NULL);
+  int prefs_lists = 0;
   if (prefs) {
+    prefs_lists = json_value_of(prefs, "favoriteIds") != NULL;
     apply_prefs_obj(prefs, st);
     free(prefs);
   }
@@ -744,6 +887,11 @@ int profile_load(Settings *st, Playlist *pl) {
     /* keep a local copy so debug runs do not depend on the live profile */
   }
   i18n_set(st->language);
+  if (prefs_lists) {
+    /* список из settings.json главный: старый mirefir-config.json не должен возвращать удалённое */
+    st->fav_n = 0;
+    st->recent_n = 0;
+  }
   if (pl) profile_restore_lists(st, pl);
   return have && pl && pl->count > 0;
 }
@@ -838,8 +986,8 @@ void profile_save_settings(const Settings *st) {
   wchar_t dir[MAX_PATH], path[MAX_PATH];
   profile_dirs(dir, NULL, MAX_PATH);
   swprintf(path, MAX_PATH, L"%s\\settings.json", dir);
-  int cap = 16384 + MAX_HIDDEN * (MAX_NAME + 8) + MAX_PATHU * 2 + MAX_UA * 2 + MAX_FAV * (MAX_ID + 4) +
-            MAX_RECENT * (MAX_ID + 4);
+  int cap = 16384 + MAX_HIDDEN * (MAX_NAME + 8) + MAX_PATHU * 2 + MAX_UA * 2 + MAX_FAV * (MAX_FAVKEY * 2 + 8) +
+            MAX_RECENT * (MAX_FAVKEY * 2 + 8);
   char *buf = (char *)malloc((size_t)cap);
   if (!buf) return;
   int n = 0;
@@ -896,13 +1044,13 @@ void profile_save_settings(const Settings *st) {
   }
   n += snprintf(buf + n, cap - n, "],\"favoriteIds\":[");
   for (int i = 0; i < st->fav_id_n && n < cap - 8; i++) {
-    char id[MAX_ID * 2];
+    char id[MAX_FAVKEY * 2];
     json_esc(st->fav_id[i], id, sizeof id);
     n += snprintf(buf + n, cap - n, "%s\"%s\"", i ? "," : "", id);
   }
   n += snprintf(buf + n, cap - n, "],\"recentIds\":[");
   for (int i = 0; i < st->recent_id_n && n < cap - 8; i++) {
-    char id[MAX_ID * 2];
+    char id[MAX_FAVKEY * 2];
     json_esc(st->recent_id[i], id, sizeof id);
     n += snprintf(buf + n, cap - n, "%s\"%s\"", i ? "," : "", id);
   }
@@ -923,11 +1071,13 @@ void profile_reset_settings(Settings *st) {
   snprintf(group, MAX_NAME, "%s", st->last_group);
   int last_i = st->last_index, vol = st->volume, muted = st->muted, weak = st->weak, play_class = st->play_class;
   int fav[MAX_FAV], fav_n = st->fav_n, recent[MAX_RECENT], recent_n = st->recent_n;
-  char fav_id[MAX_FAV][MAX_ID], rec_id[MAX_RECENT][MAX_ID];
+  char(*fav_id)[MAX_FAVKEY] = (char(*)[MAX_FAVKEY])malloc((size_t)MAX_FAV * MAX_FAVKEY);
+  char rec_id[MAX_RECENT][MAX_FAVKEY];
+  if (!fav_id) return;
   int fav_id_n = st->fav_id_n, rec_id_n = st->recent_id_n;
   memcpy(fav, st->fav, sizeof fav);
   memcpy(recent, st->recent, sizeof recent);
-  memcpy(fav_id, st->fav_id, sizeof fav_id);
+  memcpy(fav_id, st->fav_id, sizeof st->fav_id);
   memcpy(rec_id, st->recent_id, sizeof rec_id);
   defaults(st);
   memcpy(st->playlists, pl, sizeof pl);
@@ -946,68 +1096,89 @@ void profile_reset_settings(Settings *st) {
   st->fav_n = fav_n;
   memcpy(st->recent, recent, sizeof recent);
   st->recent_n = recent_n;
-  memcpy(st->fav_id, fav_id, sizeof fav_id);
+  memcpy(st->fav_id, fav_id, sizeof st->fav_id);
   st->fav_id_n = fav_id_n;
   memcpy(st->recent_id, rec_id, sizeof rec_id);
   st->recent_id_n = rec_id_n;
+  free(fav_id);
   profile_sync_epg(st);
   profile_save_settings(st);
 }
 
+/* Видимое избранное/недавние (st->fav, st->recent) -> главный список записей (st->fav_id, st->recent_id).
+   Записи, которых сейчас нет в плейлисте (провайдер временно убрал канал), остаются в конце списка. */
 void profile_remember_lists(Settings *st, const Playlist *pl) {
-  if (!st) return;
-  if (!pl) {
-    st->fav_id_n = 0;
-    st->recent_id_n = 0;
-    return;
-  }
+  if (!st || !pl || pl->count < 1) return;
+  char(*nf)[MAX_FAVKEY] = (char(*)[MAX_FAVKEY])malloc((size_t)MAX_FAV * MAX_FAVKEY);
+  if (!nf) return;
   int n = 0;
   for (int i = 0; i < st->fav_n && n < MAX_FAV; i++) {
     int idx = st->fav[i];
-    if (idx < 0 || idx >= pl->count || !pl->items[idx].id[0]) continue;
-    snprintf(st->fav_id[n++], MAX_ID, "%s", pl->items[idx].id);
+    if (idx < 0 || idx >= pl->count) continue;
+    ref_make(&pl->items[idx], nf[n++], MAX_FAVKEY);
   }
+  for (int i = 0; i < st->fav_id_n && n < MAX_FAV; i++) {
+    if (!st->fav_id[i][0]) continue;
+    FavRef r;
+    ref_parse(st->fav_id[i], &r);
+    if (ref_find(pl, &r) >= 0) continue;
+    int dup = 0;
+    for (int k = 0; k < n && !dup; k++) dup = strcmp(nf[k], st->fav_id[i]) == 0;
+    if (!dup) snprintf(nf[n++], MAX_FAVKEY, "%s", st->fav_id[i]);
+  }
+  memcpy(st->fav_id, nf, (size_t)n * MAX_FAVKEY);
   st->fav_id_n = n;
+  free(nf);
   n = 0;
   for (int i = 0; i < st->recent_n && n < MAX_RECENT; i++) {
     int idx = st->recent[i];
-    if (idx < 0 || idx >= pl->count || !pl->items[idx].id[0]) continue;
-    snprintf(st->recent_id[n++], MAX_ID, "%s", pl->items[idx].id);
+    if (idx < 0 || idx >= pl->count) continue;
+    ref_make(&pl->items[idx], st->recent_id[n++], MAX_FAVKEY);
   }
   st->recent_id_n = n;
 }
 
+/* Главный список записей -> видимое избранное/недавние (индексы в плейлисте). Дубли убираются,
+   найденные записи переписываются в полный формат. */
+static int resolve_entries(const Playlist *pl, char (*ids)[MAX_FAVKEY], int *id_n, int *out, int *out_n, int max) {
+  int n = 0, w = 0;
+  for (int i = 0; i < *id_n; i++) {
+    if (!ids[i][0]) continue;
+    FavRef r;
+    ref_parse(ids[i], &r);
+    int found = ref_find(pl, &r);
+    if (found >= 0) {
+      int dup = 0;
+      for (int k = 0; k < n && !dup; k++) dup = out[k] == found;
+      if (dup) continue;
+      if (n < max) out[n++] = found;
+      ref_make(&pl->items[found], ids[w], MAX_FAVKEY);
+    } else if (w != i) {
+      memmove(ids[w], ids[i], MAX_FAVKEY);
+    }
+    w++;
+  }
+  *id_n = w;
+  *out_n = n;
+  return n;
+}
+
 void profile_restore_lists(Settings *st, const Playlist *pl) {
   if (!st || !pl) return;
-  if (st->fav_id_n) {
-    int n = 0;
-    for (int i = 0; i < st->fav_id_n && n < MAX_FAV; i++) {
-      if (!st->fav_id[i][0]) continue;
-      int found = -1;
-      for (int k = 0; k < pl->count; k++) {
-        if (strcmp(pl->items[k].id, st->fav_id[i]) == 0) {
-          found = k;
-          break;
-        }
-      }
-      if (found >= 0) st->fav[n++] = found;
-    }
-    st->fav_n = n;
-  }
+  if (st->fav_id_n) resolve_entries(pl, st->fav_id, &st->fav_id_n, st->fav, &st->fav_n, MAX_FAV);
   if (st->recent_id_n) {
+    /* недавние: ненайденные не храним */
+    resolve_entries(pl, st->recent_id, &st->recent_id_n, st->recent, &st->recent_n, MAX_RECENT);
     int n = 0;
-    for (int i = 0; i < st->recent_id_n && n < MAX_RECENT; i++) {
-      if (!st->recent_id[i][0]) continue;
-      int found = -1;
-      for (int k = 0; k < pl->count; k++) {
-        if (strcmp(pl->items[k].id, st->recent_id[i]) == 0) {
-          found = k;
-          break;
-        }
+    for (int i = 0; i < st->recent_id_n; i++) {
+      FavRef r;
+      ref_parse(st->recent_id[i], &r);
+      if (ref_find(pl, &r) >= 0) {
+        if (n != i) memmove(st->recent_id[n], st->recent_id[i], MAX_FAVKEY);
+        n++;
       }
-      if (found >= 0) st->recent[n++] = found;
     }
-    st->recent_n = n;
+    st->recent_id_n = n;
   }
 }
 
@@ -1118,6 +1289,10 @@ int profile_playlist_refresh_start(Settings *st, int force) {
   if (g_pl_th) CloseHandle(g_pl_th);
   g_pl_th = t;
   return 1;
+}
+
+int profile_playlist_refresh_pending(void) {
+  return InterlockedCompareExchange(&g_pl_done, 0, 0) != 0;
 }
 
 int profile_playlist_refresh_take(Playlist *pl) {
@@ -1321,16 +1496,40 @@ int pick_folder(char *out, int max) {
   return wide_to_utf8(w, out, max) && out[0] != 0;
 }
 
+/* JSON-строка для текста плейлиста: переводы строк и табы сохраняются (json_esc их отбрасывает) */
+static void json_esc_text(const char *in, char *out, int max) {
+  int o = 0;
+  for (int i = 0; in && in[i] && o < max - 3; i++) {
+    unsigned char c = (unsigned char)in[i];
+    if (c == '"' || c == '\\') {
+      out[o++] = '\\';
+      out[o++] = (char)c;
+    } else if (c == '\n') {
+      out[o++] = '\\';
+      out[o++] = 'n';
+    } else if (c == '\r') {
+      out[o++] = '\\';
+      out[o++] = 'r';
+    } else if (c == '\t') {
+      out[o++] = '\\';
+      out[o++] = 't';
+    } else if (c >= 32) {
+      out[o++] = (char)c;
+    }
+  }
+  out[o] = 0;
+}
+
 int profile_export_backup(const Settings *st, const Playlist *pl, const char *path) {
-  (void)pl;
   if (!st || !path || !path[0]) return 0;
+  profile_remember_lists((Settings *)st, pl);
   wchar_t wpath[MAX_PATH], dir[MAX_PATH], m3u[MAX_PATH];
   if (!utf8_to_wide(path, wpath, MAX_PATH)) return 0;
   profile_dirs(dir, NULL, MAX_PATH);
   swprintf(m3u, MAX_PATH, L"%s\\playlist.m3u", dir);
   char *text = read_file_utf8(m3u, NULL);
   int cap = 16384 + (text ? (int)strlen(text) * 2 : 0) + st->pl_n * (MAX_URL * 2 + 80) + st->epg_n * (MAX_URL * 2 + 80) +
-            MAX_FAV * (MAX_NAME * 2 + MAX_ID * 2 + 16);
+            MAX_FAV * (MAX_FAVKEY * 4 + 16) + MAX_FAV * (MAX_FAVKEY * 2 + 8);
   char *buf = (char *)malloc((size_t)cap);
   if (!buf) {
     free(text);
@@ -1372,29 +1571,27 @@ int profile_export_backup(const Settings *st, const Playlist *pl, const char *pa
   n += snprintf(buf + n, cap - n, "],\"activePlaylistId\":\"%s\"", st->active_pl);
   n += snprintf(buf + n, cap - n, ",\"favorites\":[");
   int fn = 0;
-  for (int i = 0; i < st->fav_n && pl && n < cap - 8; i++) {
-    int idx = st->fav[i];
-    if (idx < 0 || idx >= pl->count) continue;
-    char name[MAX_NAME * 2];
-    json_esc(pl->items[idx].name, name, sizeof name);
+  /* favorites — имена (читаемо и для старых версий), favoriteIds — главный список записей */
+  for (int i = 0; i < st->fav_id_n && n < cap - 8; i++) {
+    FavRef r;
+    ref_parse(st->fav_id[i], &r);
+    if (!r.n[0]) continue;
+    char name[MAX_FAVKEY * 2];
+    json_esc(r.n, name, sizeof name);
     n += snprintf(buf + n, cap - n, "%s\"%s\"", fn ? "," : "", name);
     fn++;
   }
   n += snprintf(buf + n, cap - n, "],\"favoriteIds\":[");
-  fn = 0;
-  for (int i = 0; i < st->fav_n && pl && n < cap - 8; i++) {
-    int idx = st->fav[i];
-    if (idx < 0 || idx >= pl->count || !pl->items[idx].id[0]) continue;
-    char id[MAX_ID * 2];
-    json_esc(pl->items[idx].id, id, sizeof id);
-    n += snprintf(buf + n, cap - n, "%s\"%s\"", fn ? "," : "", id);
-    fn++;
+  for (int i = 0; i < st->fav_id_n && n < cap - 8; i++) {
+    char id[MAX_FAVKEY * 2];
+    json_esc(st->fav_id[i], id, sizeof id);
+    n += snprintf(buf + n, cap - n, "%s\"%s\"", i ? "," : "", id);
   }
   n += snprintf(buf + n, cap - n, "]");
   if (text) {
     char *esc = (char *)malloc(strlen(text) * 2 + 8);
     if (esc) {
-      json_esc(text, esc, (int)(strlen(text) * 2 + 8));
+      json_esc_text(text, esc, (int)(strlen(text) * 2 + 8));
       n += snprintf(buf + n, cap - n, ",\"playlistText\":\"%s\"", esc);
       free(esc);
     }
@@ -1440,7 +1637,7 @@ int profile_import_backup(Settings *st, Playlist *pl, const char *path) {
     }
     if (pl->count) {
       parse_lists(json, st, pl);
-      if (!st->fav_n) profile_restore_lists(st, pl);
+      profile_restore_lists(st, pl);
     }
   }
   if (!st->pl_n && pl && pl->count) {
@@ -1671,9 +1868,16 @@ int cloud_apply_code(Settings *st, Playlist *pl, const char *code) {
     snprintf(st->active_pl, MAX_ID, "%s", st->playlists[0].id);
     ok = profile_fetch_playlist(pl, st->playlists[0].url);
     if (ok && pl->count) {
-      ListCtx fc = {pl, st};
       st->fav_n = 0;
-      json_array_strings(json_value_of(json, "f"), on_favorite, &fc);
+      st->fav_id_n = 0;
+      NameCtx *nc = (NameCtx *)calloc(1, sizeof *nc);
+      if (nc) {
+        nc->st = st;
+        nc->pl = pl;
+        json_array_strings(json_value_of(json, "f"), on_fav_name, nc);
+        free(nc);
+      }
+      profile_restore_lists(st, pl);
     }
   }
   free(json);

@@ -10,9 +10,9 @@
 #include <string.h>
 #include <wchar.h>
 
-#define MIREFIR_VERSION "1.0.28"
+#define MIREFIR_VERSION "1.0.29"
 #define IDI_APP 1
-enum { MAX_URL = 3072, MAX_NAME = 192, MAX_UA = 256, MAX_REF = 512, MAX_FAMILY = 192, MAX_ID = 80, MAX_TVG = 96, MAX_FAV = 512, MAX_RECENT = 10, MAX_CATCHUP = 32, MAX_CATCHUP_SRC = 768, MAX_SAVED = 32, MAX_PIN = 8, MAX_KEY = 24, MAX_PATHU = 512, MAX_HIDDEN = 64 };
+enum { MAX_URL = 3072, MAX_NAME = 192, MAX_UA = 256, MAX_REF = 512, MAX_FAMILY = 192, MAX_ID = 80, MAX_TVG = 96, MAX_FAV = 512, MAX_FAVKEY = 256, MAX_RECENT = 10, MAX_CATCHUP = 32, MAX_CATCHUP_SRC = 768, MAX_SAVED = 32, MAX_PIN = 8, MAX_KEY = 24, MAX_PATHU = 512, MAX_HIDDEN = 64 };
 
 typedef struct Channel {
   char name[MAX_NAME];
@@ -22,6 +22,9 @@ typedef struct Channel {
   char family[MAX_FAMILY];
   char group[MAX_NAME];
   char id[MAX_ID];
+  /* хеш url+имя и хеш url без номера в плейлисте: стабильные ключи избранного (см. profile.c, Refs.java) */
+  char key[16];
+  char ukey[16];
   char tvg_id[MAX_TVG];
   char tvg_name[MAX_NAME];
   char catchup[MAX_CATCHUP];
@@ -115,11 +118,11 @@ typedef struct Settings {
   int last_index;
   int fav[MAX_FAV];
   int fav_n;
-  char fav_id[MAX_FAV][MAX_ID];
+  char fav_id[MAX_FAV][MAX_FAVKEY];
   int fav_id_n;
   int recent[MAX_RECENT];
   int recent_n;
-  char recent_id[MAX_RECENT][MAX_ID];
+  char recent_id[MAX_RECENT][MAX_FAVKEY];
   int recent_id_n;
 } Settings;
 
@@ -150,6 +153,7 @@ void profile_restore_lists(Settings *st, const Playlist *pl);
 int profile_fetch_playlist(Playlist *pl, const char *url);
 void profile_mark_playlist_fetched(Settings *st);
 int profile_playlist_refresh_start(Settings *st, int force);
+int profile_playlist_refresh_pending(void);
 int profile_playlist_refresh_take(Playlist *pl);
 void profile_playlist_refresh_shutdown(void);
 void i18n_set(const char *lang);

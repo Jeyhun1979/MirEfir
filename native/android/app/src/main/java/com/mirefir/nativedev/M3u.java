@@ -204,7 +204,10 @@ final class M3u {
       if (pending.group == null || pending.group.isEmpty()) pending.group = Util.others();
       pending.family = foldFamily(pending.name);
       pending.quality = qualityOf(pending.name, pending.url);
-      pending.id = makeId(out.size() + 1, pending.url, pending.tvgName.isEmpty() ? pending.name : pending.tvgName);
+      String idName = pending.tvgName.isEmpty() ? pending.name : pending.tvgName;
+      pending.id = makeId(out.size() + 1, pending.url, idName);
+      pending.key = hash36(pending.url + idName);
+      pending.ukey = hash36(pending.url);
       out.add(pending);
       ua = "";
       ref = "";
@@ -237,11 +240,16 @@ final class M3u {
   }
 
   private static String makeId(int index1, String url, String name) {
-    String src = (url == null ? "" : url) + (name == null ? "" : name);
+    return index1 + "-" + hash36((url == null ? "" : url) + (name == null ? "" : name));
+  }
+
+  /** Хеш строки в base36 (тот же, что в суффиксе старого идентификатора и на Windows). */
+  static String hash36(String src) {
+    if (src == null) src = "";
     int h = 0;
     for (int i = 0; i < src.length(); i++) h = (h << 5) - h + src.charAt(i);
     long v = h < 0 ? (h == Integer.MIN_VALUE ? 0x80000000L : -h) : h;
-    return index1 + "-" + Long.toString(v, 36);
+    return Long.toString(v, 36);
   }
 
   static int findName(List<Channel> pl, String name) {
