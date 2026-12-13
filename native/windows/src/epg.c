@@ -72,6 +72,8 @@ static long long g_saved_at;
 static long long g_next_try;
 static int g_file_back;
 static int g_file_ahead;
+/* Набор каналов, под который гид скачан в последний раз (0 — неизвестно); новые каналы меняют его и ведут к докачке. */
+static unsigned g_data_hash;
 enum { EPG_HTTP_MS = 20000, EPG_KEY_MAX = 80 };
 static CRITICAL_SECTION g_lock;
 static int g_lock_on;
@@ -271,6 +273,7 @@ void epg_stop(void) {
   g_icon_rank = NULL;
   g_n = 0;
   g_epg_ver = 0;
+  g_data_hash = 0;
   g_ready = 0;
   g_dirty = 0;
   if (g_lock_on) {
@@ -1448,7 +1451,7 @@ static int native_epg_save(void) {
     if (g_now[i].slot_n > 0 || (g_icon && g_icon[i][0])) nch++;
   }
   ok = ok && fwrite("MEPG", 1, 4, f) == 4;
-  ok = ok && put_u16(f, 2);
+  ok = ok && put_u16(f, 3);
   ok = ok && put_u16(f, 1);
   ok = ok && put_i64(f, now);
   ok = ok && put_i64(f, from);
@@ -1456,6 +1459,7 @@ static int native_epg_save(void) {
   ok = ok && put_u16(f, (unsigned)g_past_days);
   ok = ok && put_u16(f, (unsigned)g_future_days);
   ok = ok && put_u32(f, nch);
+  ok = ok && put_u32(f, g_data_hash);
   for (int i = 0; i < g_n && ok; i++) {
     EpgNow *e = &g_now[i];
     if (e->slot_n < 1 && !(g_icon && g_icon[i][0])) continue;
@@ -1488,7 +1492,7 @@ static int native_epg_save(void) {
   g_saved_at = now;
   g_file_back = g_past_days;
   g_file_ahead = g_future_days;
-  g_epg_ver = 2;
+  g_epg_ver = 3;
   return 1;
 }
 
@@ -1505,7 +1509,8 @@ static int native_epg_load(void) {
   unsigned ver = 0, flags = 0, nch = 0, back = 0, ahead = 0;
   long long saved = 0, from = 0, to = 0;
   g_epg_ver = 0;
-  if (!get_u16(f, &ver) || (ver != 1 && ver != 2) || !get_u16(f, &flags)) {
+  unsigned hash = 0;
+  if (!get_u16(f, &ver) || (ver != 1 && ver != 2 && ver != 3) || !get_u16(f, &flags)) {
     fclose(f);
     return 0;
   }
@@ -1514,6 +1519,10 @@ static int native_epg_load(void) {
     return 0;
   }
   if (!get_u16(f, &back) || !get_u16(f, &ahead) || !get_u32(f, &nch)) {
+    fclose(f);
+    return 0;
+  }
+  if (ver == 3 && !get_u32(f, &hash)) {
     fclose(f);
     return 0;
   }
@@ -1528,7 +1537,7 @@ static int native_epg_load(void) {
     unsigned slots = 0;
     icon[0] = 0;
     if (!get_str(f, key, EPG_KEY_MAX)) break;
-    if (ver == 2 && !get_str16(f, icon, MAX_REF)) break;
+    if (ver >= 2 && !get_str16(f, icon, MAX_REF)) break;
     if (!get_u16(f, &slots)) break;
     if (icon[0]) apply_saved_icon(key, icon);
     int idx = channel_index_for_key(key);
@@ -1552,17 +1561,44 @@ static int native_epg_load(void) {
     g_file_back = (int)back;
     g_file_ahead = (int)ahead;
     g_epg_ver = (int)ver;
+    g_data_hash = hash;
     g_dirty = 1;
   }
   return loaded;
 }
 
-static int native_epg_fresh(void) {
+/* Хеш набора каналов плейлиста (порядок не важен): tvg-id или имя, как ключ гида. */
+static unsigned channel_set_hash(void) {
+  unsigned sum = 0;
+  if (!g_pl) return 1;
+  for (int i = 0; i < g_pl->count; i++) {
+    const Channel *c = &g_pl->items[i];
+    const char *k = c->tvg_id[0] ? c->tvg_id : c->name;
+    unsigned h = 2166136261u;
+    for (const unsigned char *p = (const unsigned char *)k; *p; p++) {
+      unsigned ch = *p;
+      if (ch >= 'A' && ch <= 'Z') ch += 32;
+      h = (h ^ ch) * 16777619u;
+    }
+    h ^= h >> 15;
+    h *= 2246822519u;
+    h ^= h >> 13;
+    sum += h;
+  }
+  return sum ? sum : 1;
+}
+
+static int native_epg_fresh_within(long long span_ms) {
   if (!g_saved_at) return 0;
   if (g_file_back != g_past_days || g_file_ahead != g_future_days) return 0;
   long long age = epg_now_ms() - g_saved_at;
   if (age < 0) return 0;
-  return age < (long long)g_epg_hours * 3600LL * 1000LL;
+  return age < span_ms;
+}
+
+/* по таймеру: данные моложе epgUpdateHours */
+static int native_epg_fresh(void) {
+  return native_epg_fresh_within((long long)g_epg_hours * 3600LL * 1000LL);
 }
 
 static int refresh_xmltv(Scan *s) {
@@ -1609,12 +1645,11 @@ static void scan_setup(Scan *s, int slice) {
   if (slice) {
     long long have = coverage_end();
     if (have < s->now) have = s->now;
-    long long chunk = (long long)g_epg_hours * 3600LL * 1000LL;
-    if (chunk < 3600LL * 1000LL) chunk = 3600LL * 1000LL;
+    /* докачка вперёд: от конца имеющегося гида до конца окна (epgDays суток), а не на epgHours часов:
+       иначе программа, включённая раз в день, отставала бы от календаря */
     s->from_ms = have - 30LL * 60LL * 1000LL;
     if (s->from_ms < win_from) s->from_ms = win_from;
-    s->to_ms = have + chunk;
-    if (s->to_ms > win_to) s->to_ms = win_to;
+    s->to_ms = win_to;
   }
   if (!g_pl || g_pl->count < 1) return;
   s->owned = (int *)malloc((size_t)g_pl->count * sizeof(int));
@@ -1683,10 +1718,15 @@ static DWORD WINAPI epg_thread(void *arg) {
   int have = native_epg_load();
   if (!have) load_live_cache(s);
   int icon_scan = have && g_epg_ver < 2;
-  int need = g_epg_force || !have || !native_epg_fresh() || icon_scan;
-  if (need && (g_epg_auto || g_epg_force || !have || icon_scan)) {
+  /* запуск и смена плейлиста: гид моложе часа не качаем (таймер epg_tick — по epgUpdateHours) */
+  /* в плейлисте появились (или исчезли) каналы: гид докачивается сразу, как бы свежо он ни был */
+  unsigned cur_hash = channel_set_hash();
+  int new_ch = have && g_data_hash != cur_hash;
+  int need = g_epg_force || !have || !native_epg_fresh_within(60LL * 60LL * 1000LL) || icon_scan || new_ch;
+  if (need && (g_epg_auto || g_epg_force || !have || icon_scan || new_ch)) {
     int ok = refresh_xmltv(s);
     if (ok) {
+      g_data_hash = cur_hash;
       epg_prune_window();
       native_epg_save();
     } else {
@@ -1721,7 +1761,9 @@ static DWORD WINAPI epg_update_thread(void *arg) {
     g_busy = 0;
     return 0;
   }
-  scan_setup(s, 1);
+  /* набор каналов изменился: докачка «вперёд» новым каналам не поможет, нужно полное окно */
+  unsigned upd_hash = channel_set_hash();
+  scan_setup(s, g_data_hash == upd_hash);
   if (s->from_ms >= s->to_ms) {
     epg_prune_window();
     native_epg_save();
@@ -1733,6 +1775,7 @@ static DWORD WINAPI epg_update_thread(void *arg) {
   }
   int ok = refresh_xmltv(s);
   if (ok) {
+    g_data_hash = upd_hash;
     epg_prune_window();
     native_epg_save();
     g_dirty = 1;

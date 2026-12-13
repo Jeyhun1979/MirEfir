@@ -124,6 +124,10 @@ static const I18nPair kTab[] = {
     {"setLang", L"Язык", L"Language"},
     {"setDesc", L"Описания передач", L"Programme descriptions"},
     {"setInterval", L"Интервал обновления", L"Update interval"},
+    {"setRefreshPl", L"Обновить плейлист", L"Update playlist"},
+    {"setRefreshPlHint", L"скачать заново сейчас", L"download again now"},
+    {"setRefreshPlFile", L"только для ссылки", L"links only"},
+    {"plRefreshFile", L"Плейлист из файла: выберите файл заново", L"File playlist: pick the file again"},
     {"setEpgAuto", L"Автообновление EPG", L"Auto-update EPG"},
     {"setOffset", L"Сдвиг времени", L"Time offset"},
     {"setEpgDays", L"Хранить программу", L"Keep programme"},
@@ -398,6 +402,18 @@ static const I18nPair kTab[] = {
     {"ms9", L"окт", L"Oct"},
     {"ms10", L"ноя", L"Nov"},
     {"ms11", L"дек", L"Dec"},
+    {"mh0", L"янв.", L"Jan"},
+    {"mh1", L"фев.", L"Feb"},
+    {"mh2", L"март", L"Mar"},
+    {"mh3", L"апр.", L"Apr"},
+    {"mh4", L"май", L"May"},
+    {"mh5", L"июнь", L"Jun"},
+    {"mh6", L"июль", L"Jul"},
+    {"mh7", L"авг.", L"Aug"},
+    {"mh8", L"сент.", L"Sep"},
+    {"mh9", L"окт.", L"Oct"},
+    {"mh10", L"нояб.", L"Nov"},
+    {"mh11", L"дек.", L"Dec"},
     {"mo0", L"января", L"January"},
     {"mo1", L"февраля", L"February"},
     {"mo2", L"марта", L"March"},
@@ -447,6 +463,13 @@ const wchar_t *i18n_wd_long(int w) {
 
 const wchar_t *i18n_mo_short(int m) {
   static const char *k[] = {"ms0", "ms1", "ms2", "ms3", "ms4", "ms5", "ms6", "ms7", "ms8", "ms9", "ms10", "ms11"};
+  if (m < 0 || m > 11) m = 0;
+  return i18n(k[m]);
+}
+
+/* Месяц для заголовка дня в списке передач: короткий, но без обрезания («сент.», «март»). */
+const wchar_t *i18n_mo_head(int m) {
+  static const char *k[] = {"mh0", "mh1", "mh2", "mh3", "mh4", "mh5", "mh6", "mh7", "mh8", "mh9", "mh10", "mh11"};
   if (m < 0 || m > 11) m = 0;
   return i18n(k[m]);
 }

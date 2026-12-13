@@ -171,6 +171,7 @@ static HFONT g_font_pad;
 static HFONT g_font_clock;
 static HFONT g_font_day;
 static HFONT g_font_tiny;
+static HFONT g_font_dhdr;
 static int g_setup_i;
 static int g_pin_from_group;
 static int g_pin_group;
@@ -184,7 +185,9 @@ static int g_fav_bak_n;
 static int g_cur_vis = 1;
 static DWORD g_mouse_at;
 static POINT g_last_pt;
-static int g_pl_boot_fetch;
+static int g_epg_wait_pl; /* при запуске гид ждёт ответ по плейлисту, потом стартует */
+static DWORD g_epg_wait_at;
+static int g_pl_manual; /* идёт ручное «Обновить плейлист» */
 static DWORD g_persist_at;
 
 static void layout(HWND host);
@@ -806,13 +809,14 @@ static void sync_prog_to_channel(void) {
   sync_day_from_program(ch, g_prog_i);
 }
 
-static void format_day_long(long long ms, wchar_t *out, int max) {
+/* «Понедельник, 14 дек.»; short_wd — «ПН, 14 дек.» для узкой колонки (текст не обрезаем). */
+static void format_day_long(long long ms, wchar_t *out, int max, int short_wd) {
   SYSTEMTIME st;
   epg_local_fields(ms, &st);
   int w = st.wDayOfWeek;
   int m = st.wMonth >= 1 && st.wMonth <= 12 ? st.wMonth - 1 : 0;
   if (w < 0 || w > 6) w = 0;
-  swprintf(out, max, L"%s, %u %s", i18n_wd_long(w), (unsigned)st.wDay, i18n_mo_long(m));
+  swprintf(out, max, L"%s, %u %s", short_wd ? i18n_wd_short(w) : i18n_wd_long(w), (unsigned)st.wDay, i18n_mo_head(m));
 }
 
 static void paint_panel(HWND hwnd, const wchar_t *title) {
@@ -1126,7 +1130,7 @@ enum {
   SID_LOGO, SID_GROWS, SID_TWOLINE, SID_CLOCKPOS, SID_CLOCKSZ, SID_CLOCKOP, SID_PROG,
   SID_AUTOPLAY, SID_REMVOL, SID_EXTPL, SID_AUDIO, SID_REC, SID_RECPATH, SID_PARENTAL,
   SID_LOCKSET, SID_PIN, SID_LANG, SID_CLOUD_COPY, SID_CLOUD_PASTE, SID_EXPORT, SID_IMPORT,
-  SID_RESET, SID_KEY, SID_HIDEGRP, SID_LOCKGRP, SID_CLOUD_SHARE, SID_BACKUP_SHARE, SID_ADD_PRI, SID_ADD_FB, SID_UPDATE,
+  SID_RESET, SID_KEY, SID_HIDEGRP, SID_LOCKGRP, SID_CLOUD_SHARE, SID_BACKUP_SHARE, SID_ADD_PRI, SID_ADD_FB, SID_UPDATE, SID_REFRESH_PL,
   SID_HEAD
 };
 
@@ -1830,6 +1834,8 @@ static void fill_set_rows(void) {
         const wchar_t *sm = strcmp(g_st->channel_sort, "name") == 0 ? i18n("sortName")
                            : strcmp(g_st->channel_sort, "number") == 0 ? i18n("sortNumber")
                                                                       : i18n("sortPlaylist");
+        add_row(SID_REFRESH_PL, i18n("setRefreshPl"),
+                profile_playlist_is_url(g_st) ? i18n("setRefreshPlHint") : i18n("setRefreshPlFile"));
         add_row(SID_PLHOURS, i18n("setInterval"), hrs);
         add_row(SID_UA, i18n("setUa"), ua[0] ? ua : i18n("setPasteBuf"));
         add_row(SID_SORT, i18n("setSort"), sm);
@@ -2102,6 +2108,16 @@ static void activate_set_row(void) {
       add_playlist_from(path);
       break;
     }
+    case SID_REFRESH_PL:
+      if (!profile_playlist_is_url(g_st)) {
+        set_note(i18n("plRefreshFile"));
+        break;
+      }
+      /* если загрузка уже идёт, новую не запускаем: покажем итог текущей */
+      profile_playlist_refresh_start(g_st, 1);
+      g_pl_manual = 1;
+      set_note(i18n("plLoading"));
+      break;
     case SID_LOAD_EPG:
       if (!g_st->epg_n && !g_st->epg_url[0]) {
         set_note(L"Укажите основной источник телепрограммы");
@@ -3546,10 +3562,26 @@ static void paint_guide(HWND hwnd) {
       long long day = epg_day_start(ps);
       if (day != prev_day) {
         wchar_t dlong[80];
-        format_day_long(day, dlong, 80);
-        RECT hr = {gw + cw + 12, py, gw + cw + pw - 8, py + 22};
-        argb_text(&a, hr, dlong, g_font_tiny, 125, 211, 252, 230, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        py += 22;
+        int hl = gw + cw + 12, hrt = gw + cw + pw - 8;
+        format_day_long(day, dlong, 80, 0);
+        int tw = text_px(&a, g_font_dhdr, dlong);
+        if (tw > hrt - hl - 24) {
+          format_day_long(day, dlong, 80, 1);
+          tw = text_px(&a, g_font_dhdr, dlong);
+        }
+        /* по центру колонки, линии по сторонам: граница суток видна сразу */
+        int tx = hl + (hrt - hl - tw) / 2;
+        if (tx < hl) tx = hl;
+        RECT hr = {tx, py, tx + tw + 2, py + 28};
+        argb_text(&a, hr, dlong, g_font_dhdr, 125, 211, 252, 240, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        {
+          int my = py + 14;
+          RECT ll = {hl + 4, my, tx - 10, my + 1};
+          RECT rl = {tx + tw + 12, my, hrt - 4, my + 1};
+          if (ll.right - ll.left > 6) argb_fill(&a, ll, 1, 125, 211, 252, 90);
+          if (rl.right - rl.left > 6) argb_fill(&a, rl, 1, 125, 211, 252, 90);
+        }
+        py += 28;
         prev_day = day;
         if (py + prow >= rc.bottom) break;
       }
@@ -3748,6 +3780,8 @@ static void rebuild_fonts(void) {
   if (g_font_clock) DeleteObject(g_font_clock);
   if (g_font_day) DeleteObject(g_font_day);
   if (g_font_tiny) DeleteObject(g_font_tiny);
+  if (g_font_dhdr) DeleteObject(g_font_dhdr);
+  g_font_dhdr = CreateFontW(16 + d, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
   g_font = CreateFontW(20 + d, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
   g_font_sm = CreateFontW(15 + d, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
   g_font_pad = CreateFontW(13 + d, 0, 0, 0, 500, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
@@ -5930,7 +5964,6 @@ void shell_init(HWND host, Playlist *pl, Settings *st, void (*zap)(int), void (*
   }
   GetCursorPos(&g_last_pt);
   g_mouse_at = GetTickCount();
-  g_pl_boot_fetch = 1;
   layout(host);
   update_start(host);
   if (needs_setup()) {
@@ -5969,7 +6002,8 @@ void shell_shutdown(void) {
   if (g_font_clock) DeleteObject(g_font_clock);
   if (g_font_day) DeleteObject(g_font_day);
   if (g_font_tiny) DeleteObject(g_font_tiny);
-  g_font = g_font_sm = g_font_pad = g_font_clock = g_font_day = g_font_tiny = NULL;
+  if (g_font_dhdr) DeleteObject(g_font_dhdr);
+  g_font = g_font_sm = g_font_pad = g_font_clock = g_font_day = g_font_tiny = g_font_dhdr = NULL;
 }
 
 void shell_layout(HWND host) { layout(host); }
@@ -6080,11 +6114,20 @@ void shell_tick(void) {
     /* пока старый плейлист ещё в памяти: избранное и недавние запоминаем записями, потом подменяем плейлист */
     if (profile_playlist_refresh_pending()) profile_remember_lists(g_st, g_pl);
     int r = profile_playlist_refresh_take(g_pl);
-    if (r != 0) {
+    /* неудача отметку «скачано» не ставит: повтор через минуту (profile_playlist_refresh_start) */
+    if (r == 1) {
       profile_mark_playlist_fetched(g_st);
       profile_save_settings(g_st);
     }
+    if (g_pl_manual && r != 0) set_note(i18n(r == 1 ? "plUpdated" : "plFail"));
+    if (r != 0) g_pl_manual = 0;
+    /* при запуске гид ждал ответ по плейлисту: не вышло (или долго нет ответа) — стартуем со старым */
+    if (g_epg_wait_pl && (r == -1 || now - g_epg_wait_at > 90000)) {
+      g_epg_wait_pl = 0;
+      if (g_pl->count) epg_start(g_pl, g_st);
+    }
     if (r == 1) {
+      g_epg_wait_pl = 0;
       profile_restore_lists(g_st, g_pl);
       rec_load(g_pl, g_st);
       rebuild_groups();
@@ -6102,9 +6145,45 @@ void shell_tick(void) {
       later(i18n_u("plUpdated"));
     }
     /* новую загрузку запускаем только после обработки результата прошлой, иначе она сбрасывает готовый флаг */
-    int force = g_pl_boot_fetch;
-    if (profile_playlist_refresh_start(g_st, force) || force) g_pl_boot_fetch = 0;
+    profile_playlist_refresh_start(g_st, 0);
   }
+}
+
+/* Запуск: сначала плейлист (если пора), потом гид. Гид качается, только если ему больше часа. */
+void shell_epg_boot(void) {
+  if (!g_pl || !g_st) return;
+  if (profile_playlist_due(g_st)) {
+    g_epg_wait_pl = 1;
+    g_epg_wait_at = GetTickCount();
+    return;
+  }
+  if (g_pl->count) epg_start(g_pl, g_st);
+}
+
+/* Канал, который играет, и папка, в которой его включили; то же для предыдущего (стрелка вправо). */
+static int g_play_ch = -1, g_prev_ch = -1;
+static char g_play_group[MAX_NAME], g_prev_group[MAX_NAME];
+
+static void note_play_group(int index) {
+  if (index != g_play_ch) {
+    if (g_play_ch >= 0 && g_play_group[0]) {
+      g_prev_ch = g_play_ch;
+      snprintf(g_prev_group, MAX_NAME, "%s", g_play_group);
+    } else {
+      g_prev_ch = -1;
+      g_prev_group[0] = 0;
+    }
+  }
+  g_play_ch = index;
+  snprintf(g_play_group, MAX_NAME, "%s", g_st && g_st->last_group[0] ? g_st->last_group : "all");
+}
+
+/* Предыдущий канал; папку берём ту, откуда ушли (избранное, кино…), а не первую подходящую. */
+int shell_prev_channel(void) {
+  int prev = player_prev_index();
+  if (prev < 0 || !g_pl || prev >= g_pl->count) return -1;
+  if (g_st && prev == g_prev_ch && g_prev_group[0]) snprintf(g_st->last_group, MAX_NAME, "%s", g_prev_group);
+  return prev;
 }
 
 void shell_on_play(int index) {
@@ -6112,6 +6191,7 @@ void shell_on_play(int index) {
   g_persist_at = GetTickCount();
   if (!g_persist_at) g_persist_at = 1;
   if (g_mode == UI_GUIDE) {
+    note_play_group(index);
     select_current_in_guide();
     if (g_focus_col == COL_CHANNELS) sync_prog_to_channel();
     InvalidateRect(g_guide, NULL, FALSE);
@@ -6122,6 +6202,7 @@ void shell_on_play(int index) {
     remember_group(0);
     fill_group(0);
   }
+  note_play_group(index);
 }
 
 int shell_next_channel(int delta) {

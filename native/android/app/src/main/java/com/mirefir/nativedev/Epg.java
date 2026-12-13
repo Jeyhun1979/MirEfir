@@ -125,6 +125,10 @@ final class Epg {
   /** Версия набора иконок: растёт, когда после закачки появились новые логотипы. */
   int iconVersion() { return iconVer; }
 
+  /** Порог для запуска приложения и смены/обновления плейлиста: моложе часа — гид не качаем. */
+  private static final long STALE_MS = 60L * 60L * 1000L;
+
+  /** Запуск приложения или смена плейлиста: перепривязка к каналам, закачка только если гиду больше часа. */
   void start() { start(false); }
 
   /**
@@ -147,9 +151,13 @@ final class Epg {
         if (my != gen) return;
         runGen = my;
         rebuildKeys();
-        if (force || !fresh()) {
+        /* автообновление выключено — качаем только если данных нет совсем (как на Windows) */
+        int rows = rowCount();
+        /* новые каналы в плейлисте: гид докачивается сразу, как бы свежо он ни было и что бы ни стояло в автообновлении */
+        boolean newChannels = rows > 0 && channelHash() != dataHash;
+        if (force || newChannels || (!fresh(STALE_MS) && (profile.st.epgAutoUpdate || rows == 0))) {
           ran = true;
-          ok = refresh(rowCount() > 0 && !force);
+          ok = refresh(rows > 0 && !force);
         }
       } catch (Throwable t) {
         Log.w(TAG, "epg job failed: " + t.getClass().getSimpleName());
@@ -230,6 +238,22 @@ final class Epg {
     lastOk = longMeta("lastOk");
     fileBack = (int) longMeta("back");
     fileAhead = (int) longMeta("ahead");
+    dataHash = longMeta("chash");
+  }
+
+  /** Набор каналов, под который гид скачан в последний раз (0 — неизвестно). Новые каналы меняют его и ведут к докачке. */
+  private volatile long dataHash;
+  private long runHash;
+
+  private long channelHash() {
+    long sum = 0;
+    for (Channel ch : new ArrayList<>(profile.pl)) {
+      String k = keyFor(ch);
+      long x = (k.hashCode() & 0xFFFFFFFFL) * 0x9E3779B97F4A7C15L;
+      x ^= x >>> 29;
+      sum += x;
+    }
+    return sum == 0 ? 1 : sum;
   }
 
   private long longMeta(String key) {
@@ -243,6 +267,8 @@ final class Epg {
     putMeta("lastOk", "" + lastOk);
     putMeta("back", "" + pastDays());
     putMeta("ahead", "" + profile.st.epgDays);
+    putMeta("chash", "" + runHash);
+    dataHash = runHash;
     fileBack = pastDays();
     fileAhead = profile.st.epgDays;
   }
@@ -259,10 +285,14 @@ final class Epg {
    * держал пульт 1,5–10 с на каждом tick.
    */
   private boolean fresh() {
+    return fresh(Math.max(1, profile.st.epgUpdateHours) * 3600L * 1000L);
+  }
+
+  /** Данные моложе {@code dueMs} и собраны под текущее окно дней. */
+  private boolean fresh(long dueMs) {
     if (lastOk <= 0) return false;
     if (fileBack != pastDays() || fileAhead != profile.st.epgDays) return false;
-    long due = Math.max(1, profile.st.epgUpdateHours) * 3600L * 1000L;
-    return System.currentTimeMillis() - lastOk < due;
+    return System.currentTimeMillis() - lastOk < dueMs;
   }
 
   /** Новые карты собираются отдельно и подменяются целиком: UI и закачка не делят HashMap. */
@@ -378,6 +408,9 @@ final class Epg {
       Log.w(TAG, "no channels to bind");
       return false;
     }
+    runHash = channelHash();
+    /* появились новые каналы: докачка «вперёд» им не поможет, нужно полное окно */
+    if (runHash != dataHash) slice = false;
     List<String> chain = profile.epgChain();
     Log.i(TAG, "refresh start: sources=" + chain.size() + " slice=" + slice);
     boolean ok = false;
@@ -418,10 +451,11 @@ final class Epg {
     winTo = to;
     replaceMode = !slice;
     if (slice) {
+      /* докачка вперёд: от конца имеющегося гида и до конца окна (epgDays суток), а не на epgUpdateHours часов —
+         иначе приставка, включённая раз в день, отставала бы от календаря и гид «таял» к концу недели */
       long have = coverageEnd();
-      long chunk = Math.max(1, profile.st.epgUpdateHours) * 3600L * 1000L;
+      if (have < System.currentTimeMillis()) have = System.currentTimeMillis();
       from = Math.max(from, have - 30L * 60L * 1000L);
-      to = Math.min(to, have + chunk);
       if (from >= to) return true;
     }
     final long keepFrom = from;

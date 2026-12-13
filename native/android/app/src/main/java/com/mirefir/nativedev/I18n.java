@@ -123,6 +123,10 @@ final class I18n {
     p("setLang", "Язык", "Language");
     p("setDesc", "Описания передач", "Programme descriptions");
     p("setInterval", "Интервал обновления", "Update interval");
+    p("setRefreshPl", "Обновить плейлист", "Update playlist");
+    p("setRefreshPlHint", "скачать заново сейчас", "download again now");
+    p("setRefreshPlFile", "только для ссылки", "links only");
+    p("plRefreshFile", "Плейлист из файла: выберите файл заново", "File playlist: pick the file again");
     p("setEpgAuto", "Автообновление EPG", "Auto-update EPG");
     p("setOffset", "Сдвиг времени", "Time offset");
     p("setEpgDays", "Хранить программу", "Keep programme");
@@ -255,6 +259,16 @@ final class I18n {
     p("voiceNet", "Нет сети для распознавания.", "No network for voice recognition.");
     p("noDesc", "Нет описания", "No description");
     p("daysCol", "ДНИ", "DAYS");
+    p("wd0", "Воскресенье", "Sunday"); p("wd1", "Понедельник", "Monday"); p("wd2", "Вторник", "Tuesday");
+    p("wd3", "Среда", "Wednesday"); p("wd4", "Четверг", "Thursday"); p("wd5", "Пятница", "Friday");
+    p("wd6", "Суббота", "Saturday");
+    p("mh0", "янв.", "Jan"); p("mh1", "фев.", "Feb"); p("mh2", "март", "Mar"); p("mh3", "апр.", "Apr");
+    p("mh4", "май", "May"); p("mh5", "июнь", "Jun"); p("mh6", "июль", "Jul"); p("mh7", "авг.", "Aug");
+    p("mh8", "сент.", "Sep"); p("mh9", "окт.", "Oct"); p("mh10", "нояб.", "Nov"); p("mh11", "дек.", "Dec");
+    p("mo0", "января", "January"); p("mo1", "февраля", "February"); p("mo2", "марта", "March");
+    p("mo3", "апреля", "April"); p("mo4", "мая", "May"); p("mo5", "июня", "June");
+    p("mo6", "июля", "July"); p("mo7", "августа", "August"); p("mo8", "сентября", "September");
+    p("mo9", "октября", "October"); p("mo10", "ноября", "November"); p("mo11", "декабря", "December");
     p("pipOff", "PiP закрыт", "PiP closed");
     p("ms0", "янв", "Jan"); p("ms1", "фев", "Feb"); p("ms2", "мар", "Mar"); p("ms3", "апр", "Apr");
     p("ms4", "май", "May"); p("ms5", "июн", "Jun"); p("ms6", "июл", "Jul"); p("ms7", "авг", "Aug");

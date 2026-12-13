@@ -10,7 +10,7 @@
 #include <string.h>
 #include <wchar.h>
 
-#define MIREFIR_VERSION "1.0.29"
+#define MIREFIR_VERSION "1.0.30"
 #define IDI_APP 1
 enum { MAX_URL = 3072, MAX_NAME = 192, MAX_UA = 256, MAX_REF = 512, MAX_FAMILY = 192, MAX_ID = 80, MAX_TVG = 96, MAX_FAV = 512, MAX_FAVKEY = 256, MAX_RECENT = 10, MAX_CATCHUP = 32, MAX_CATCHUP_SRC = 768, MAX_SAVED = 32, MAX_PIN = 8, MAX_KEY = 24, MAX_PATHU = 512, MAX_HIDDEN = 64 };
 
@@ -154,6 +154,8 @@ int profile_fetch_playlist(Playlist *pl, const char *url);
 void profile_mark_playlist_fetched(Settings *st);
 int profile_playlist_refresh_start(Settings *st, int force);
 int profile_playlist_refresh_pending(void);
+int profile_playlist_is_url(const Settings *st);
+int profile_playlist_due(const Settings *st);
 int profile_playlist_refresh_take(Playlist *pl);
 void profile_playlist_refresh_shutdown(void);
 void i18n_set(const char *lang);
@@ -164,6 +166,7 @@ const wchar_t *i18n_wd_short(int w);
 const wchar_t *i18n_wd_long(int w);
 const wchar_t *i18n_mo_short(int m);
 const wchar_t *i18n_mo_long(int m);
+const wchar_t *i18n_mo_head(int m);
 int clipboard_read_utf8(char *out, int max);
 int clipboard_read_utf8_full(char *out, int max);
 int clipboard_write_utf8(const char *text);
@@ -341,6 +344,8 @@ int shell_context(void);
 int shell_appcommand(int cmd);
 void shell_mouse_moved(void);
 void shell_tick(void);
+void shell_epg_boot(void);
+int shell_prev_channel(void);
 void shell_on_play(int index);
 void shell_request_exit(void);
 int shell_host_click(void);

@@ -91,7 +91,7 @@ static void boot(HWND hwnd) {
     set_status(L"Нет плейлиста. Добавьте ссылку на M3U в окне плейлиста или положите playlist.m3u в папку профиля MirEfir.");
   }
   shell_init(hwnd, &g_pl, &g_st, zap, on_quit, on_fs);
-  if (g_pl.count) epg_start(&g_pl, &g_st);
+  shell_epg_boot();
   device_sync(&g_st);
   if (g_pl.count && (player_alive() || player_start(hwnd))) {
     g_engine_ok = 1;
@@ -198,7 +198,7 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       }
       if (shell_keydown(wp)) return 0;
       if (wp == VK_RIGHT) {
-        int prev = player_prev_index();
+        int prev = shell_prev_channel();
         if (prev >= 0) zap(prev);
         return 0;
       }

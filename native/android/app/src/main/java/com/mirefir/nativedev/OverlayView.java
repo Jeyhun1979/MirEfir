@@ -187,14 +187,16 @@ final class OverlayView extends View {
     }
     if (needDraw) invalidate();
     if (rec != null && player != null) rec.tick(player.index);
+    syncPlaying();
     if (epg != null && mode != MULTI) epg.tick();
     if (mode == GUIDE) logos.tick(visibleLogoUrls());
     if (profile.playlistRefreshDue()) {
       netExec.execute(() -> {
-        String before = profile.activeUrl();
-        profile.refreshIfDue(false);
+        boolean ok = profile.refreshIfDue(false);
         post(() -> {
-          if (before != null) note(I18n.t("plUpdated"), 1600);
+          if (!ok) return;
+          note(I18n.t("plUpdated"), 1600);
+          if (epg != null) epg.start();
         });
       });
     }
@@ -1739,11 +1741,19 @@ final class OverlayView extends View {
       c.drawText(TextUtils.ellipsize(I18n.t(epg != null && epg.busy() ? "epgWait" : "noProgram"), text, pw - dp(24),
           TextUtils.TruncateAt.END).toString(), px + dp(12), y0 + dp(26), text);
     } else {
-      listBegin(c, lProg, px, y0, px + pw, h, pRow, guideList.size(), guideI, true);
+      ensureDayHeaders();
+      int nP = guideList.size();
+      /* между передачами разных суток стоит строка-заголовок с датой: у неё свой слот в списке */
+      int vTotal = nP + hdrPre[nP - 1];
+      int vSel = guideI >= 0 && guideI < nP ? guideI + hdrPre[guideI] : guideI;
+      listBegin(c, lProg, px, y0, px + pw, h, pRow, vTotal, vSel, true);
       Channel pCh = pHeadCh >= 0 && pHeadCh < profile.pl.size() ? profile.pl.get(pHeadCh) : null;
-      for (int i = firstRow(lProg); i < guideList.size(); i++) {
-        float y = y0 + (i - lProg.off) * pRow;
-        if (y >= h) break;
+      for (int i = 0; i < nP; i++) {
+        int vp = i + hdrPre[i];
+        float y = y0 + (vp - lProg.off) * pRow;
+        if ((hdrAt[i] ? y - pRow : y) >= h) break;
+        if (hdrAt[i]) drawDayHeader(c, guideList.get(i).start, px, pw, y - pRow, y0, h, pRow);
+        if (y + pRow <= y0) continue;
         Programme p = guideList.get(i);
         boolean hot = focusCol == COL_P && i == guideI;
         boolean selected = i == guideI;
@@ -1795,6 +1805,59 @@ final class OverlayView extends View {
       rr(c, dp(16), h - dp(48), dp(16) + tw, h - dp(12), dp(8));
       c.drawText(hm, dp(28), h - dp(24), text);
     }
+  }
+
+  /** Для каждой передачи: стоит ли перед ней заголовок новых суток и сколько заголовков до неё включительно. */
+  private boolean[] hdrAt = new boolean[0];
+  private int[] hdrPre = new int[0];
+  private long hdrSig = Long.MIN_VALUE;
+
+  private void ensureDayHeaders() {
+    int n = guideList.size();
+    long sig = n == 0 ? 0 : n * 1000003L + guideList.get(0).start * 31L + guideList.get(n - 1).start;
+    if (n == hdrAt.length && sig == hdrSig) return;
+    hdrSig = sig;
+    hdrAt = new boolean[n];
+    hdrPre = new int[n];
+    Calendar cal = Calendar.getInstance();
+    int prev = -1, cnt = 0;
+    for (int i = 0; i < n; i++) {
+      cal.setTimeInMillis(guideList.get(i).start);
+      int dk = cal.get(Calendar.YEAR) * 400 + cal.get(Calendar.DAY_OF_YEAR);
+      if (i == 0 || dk != prev) {
+        hdrAt[i] = true;
+        cnt++;
+      }
+      hdrPre[i] = cnt;
+      prev = dk;
+    }
+  }
+
+  /** Дата («Понедельник, 14 декабря») перед первой передачей каждых суток, в том числе в начале списка. */
+  private void drawDayHeader(Canvas c, long dayMs, float px, float pw, float y, float y0, float h, float rowH) {
+    if (y + rowH <= y0 || y >= h) return;
+    Calendar cal = Calendar.getInstance();
+    cal.setTimeInMillis(dayMs);
+    /* как на Windows: по центру, линии по сторонам, «Понедельник, 14 дек.»; не влезло — «ПН, 14 дек.», без обрезания */
+    int wd = cal.get(Calendar.DAY_OF_WEEK) - 1;
+    String tail = ", " + cal.get(Calendar.DAY_OF_MONTH) + " " + I18n.t("mh" + cal.get(Calendar.MONTH));
+    String lab = I18n.t("wd" + wd) + tail;
+    text.setTextSize(ts(15));
+    text.setFakeBoldText(true);
+    text.setColor(Color.rgb(125, 211, 252));
+    float room = pw - dp(32) - dp(24);
+    if (text.measureText(lab) > room) lab = I18n.t("ws" + wd) + tail;
+    float tw = text.measureText(lab);
+    float cx = px + pw / 2f;
+    float ty = y + rowH * 0.64f;
+    c.drawText(lab, cx - tw / 2f, ty, text);
+    text.setFakeBoldText(false);
+    fill.setColor(Color.argb(90, 125, 211, 252));
+    float ly = ty - dp(5);
+    float l1 = px + dp(16), l2 = cx - tw / 2f - dp(10);
+    float r1 = cx + tw / 2f + dp(10), r2 = px + pw - dp(16);
+    if (l2 - l1 > dp(6)) c.drawRect(l1, ly, l2, ly + dp(1), fill);
+    if (r2 - r1 > dp(6)) c.drawRect(r1, ly, r2, ly + dp(1), fill);
   }
 
   /** Перемещение избранного пальцем: панель ▲ ▼ «Готово» ✕ внизу экрана. Тап по каналу выбирает, какой двигать. */
@@ -3104,7 +3167,7 @@ final class OverlayView extends View {
 
   private boolean onRight() {
     if (mode == EXIT) { exitI = 1 - exitI; invalidate(); return true; }
-    if (mode == LIVE) { if (player.prev >= 0) zapTo(player.prev); return true; }
+    if (mode == LIVE) { zapPrev(); return true; }
     if (mode == PAD) {
       if (padFocus == PAD_BAR) { padNudge(15); keepPad(); return true; }
       if (padFocus == PAD_NONE) return true;
@@ -4199,14 +4262,56 @@ final class OverlayView extends View {
     zapTo(inGroup.get(pos));
   }
 
+  /** Канал, который сейчас играет, и папка, в которой его включили; предыдущий канал и его папка. */
+  private int playCh = -1, prevPlayCh = -1;
+  private String playGroup, prevPlayGroup;
+
+  /** Перед переключением: текущий канал со своей папкой становится «предыдущим». lastGroup уже указывает папку нового. */
+  private void noteSwitch(int to) {
+    int cur = player.index;
+    if (cur >= 0 && cur != to) {
+      if (playCh == cur && playGroup != null) {
+        prevPlayCh = cur;
+        prevPlayGroup = playGroup;
+      } else {
+        prevPlayCh = -1;
+        prevPlayGroup = null;
+      }
+    }
+    playCh = to;
+    playGroup = profile.st.lastGroup;
+  }
+
+  /** Канал мог смениться не через zapTo (запуск, интент): папку запоминаем по lastGroup на этот момент. */
+  private void syncPlaying() {
+    if (player != null && player.index >= 0 && playCh != player.index) {
+      playCh = player.index;
+      playGroup = profile.st.lastGroup;
+    }
+  }
+
+  /** Вправо в эфире: назад на предыдущий канал в той же папке, откуда ушли. */
+  void zapPrev() {
+    if (player == null || player.prev < 0) return;
+    int p = player.prev;
+    if (p == prevPlayCh && prevPlayGroup != null && !prevPlayGroup.isEmpty()) {
+      profile.st.lastGroup = prevPlayGroup;
+      if (groups.isEmpty()) rebuildGroups();
+      applyPlayingGroup(p);
+    }
+    zapTo(p);
+  }
+
   void zapTo(int i) {
     rec.onZap();
+    noteSwitch(i);
     player.play(i, 4);
     setMode(LIVE);
   }
 
   private void zapStay(int i) {
     rec.onZap();
+    noteSwitch(i);
     player.play(i, 4);
     invalidate();
   }
@@ -4517,6 +4622,7 @@ final class OverlayView extends View {
         rows.add(new Row(8, I18n.t("setXtUser"), xtUser.isEmpty() ? I18n.t("xtPaste") : I18n.t("xtSet")));
         rows.add(new Row(9, I18n.t("setXtPass"), xtPass.isEmpty() ? I18n.t("xtPaste") : I18n.t("xtSet")));
         rows.add(new Row(2, I18n.t("setXtAdd"), I18n.t("xtBuild")));
+        rows.add(new Row(19, I18n.t("setRefreshPl"), profile.activeIsUrl() ? I18n.t("setRefreshPlHint") : I18n.t("setRefreshPlFile")));
         rows.add(new Row(3, I18n.t("setInterval"), s.playlistUpdateHours + " " + I18n.t("hoursShort")));
         rows.add(new Row(4, I18n.t("setUa"), s.userAgent));
         rows.add(new Row(5, I18n.t("setSort"), sortLab(s.channelSort)));
@@ -4740,6 +4846,17 @@ final class OverlayView extends View {
         break;
       case 13: s.epgOffsetHours = s.epgOffsetHours >= 12 ? -12 : s.epgOffsetHours + 1; epg.applySettings(); epg.start(true); break;
       case 18: openUrlEditor(U_EPG1, SETTINGS); return;
+      case 19:
+        if (!profile.activeIsUrl()) { note(I18n.t("plRefreshFile"), 2200); return; }
+        note(I18n.t("plLoading"), 2500);
+        netExec.execute(() -> {
+          boolean ok = profile.refreshIfDue(true);
+          post(() -> {
+            note(I18n.t(ok ? "plUpdated" : "plFail"), 1600);
+            if (ok && epg != null) epg.start();
+          });
+        });
+        return;
       case 14: s.epgDays = cycle(s.epgDays, new int[] {1, 2, 3, 5, 7, 14}); epg.applySettings(); break;
       case 15: s.epgAutoUpdate = !s.epgAutoUpdate; break;
       case 16: s.epgUpdateHours = cycle(s.epgUpdateHours, new int[] {3, 6, 12, 24}); break;
@@ -4955,7 +5072,8 @@ final class OverlayView extends View {
     }
     boolean subHold = (downKind == H_PAD && downIdx == 7)
         || (downKind == H_BURGER_ITEM && downIdx >= 0 && downIdx < BURGER.length && BURGER[downIdx] == BURGER_AUDIO);
-    if (subHold || (mode == LIVE && downKind == 0)) postDelayed(longRun, 550);
+    boolean guideHold = mode == GUIDE && downKind == H_GCH && !chmOn && !favMoving;
+    if (subHold || guideHold || (mode == LIVE && downKind == 0)) postDelayed(longRun, 550);
     if (mode == GUIDE && favMoving && (downKind == H_FAVUP || downKind == H_FAVDN)) postDelayed(favRepeat, 450);
     invalidate();
   }
@@ -5071,7 +5189,9 @@ final class OverlayView extends View {
     if (mode == LIVE && downKind == 0) {
       openChMenu();
     } else if (mode == GUIDE && downKind == H_GCH) {
+      focusCol = COL_C;
       chI = downIdx;
+      lChan.lastSel = downIdx;
       openChMenu();
     } else if (downKind == H_PAD && downIdx == 7) {
       if (player != null) player.cycleSubs();
@@ -5096,7 +5216,7 @@ final class OverlayView extends View {
         zap(dy < 0 ? -1 : 1);
       } else if (adx > ady && adx > min) {
         if (dx > 0 && downX < w * 0.4f) openGuide();
-        else if (dx < 0 && downX > w * 0.6f && player != null && player.prev >= 0) zapTo(player.prev);
+        else if (dx < 0 && downX > w * 0.6f) zapPrev();
       }
     } else if (mode == PAD) {
       burgerOpen = false;

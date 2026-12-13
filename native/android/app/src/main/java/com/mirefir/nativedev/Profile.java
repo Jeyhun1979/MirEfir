@@ -416,15 +416,22 @@ final class Profile {
     return server + "/get.php?username=" + Util.enc(user) + "&password=" + Util.enc(pass) + "&type=m3u_plus";
   }
 
-  void refreshIfDue(boolean force) {
-    if (st.playlists.isEmpty()) return;
+  /** @return true, если плейлист скачан и заменён (у вызывающего тогда есть повод перепривязать гид). */
+  boolean refreshIfDue(boolean force) {
+    if (st.playlists.isEmpty()) return false;
     long due = st.playlistUpdateHours * 3600L * 1000L;
-    if (!force && st.plFetchedMs > 0 && System.currentTimeMillis() - st.plFetchedMs < due) return;
+    if (!force && st.plFetchedMs > 0 && System.currentTimeMillis() - st.plFetchedMs < due) return false;
     String url = activeUrl();
-    if (url == null || url.isEmpty()) return;
-    if (!Util.starts(url, "http://") && !Util.starts(url, "https://")) return;
+    if (url == null || url.isEmpty()) return false;
+    if (!Util.starts(url, "http://") && !Util.starts(url, "https://")) return false;
     lastRefreshAt = System.currentTimeMillis();
-    fetchPlaylist(url);
+    return fetchPlaylist(url);
+  }
+
+  /** Активный плейлист — ссылка (его можно перекачать); файл с диска сам не обновляется. */
+  boolean activeIsUrl() {
+    String url = activeUrl();
+    return url != null && (Util.starts(url, "http://") || Util.starts(url, "https://"));
   }
 
   boolean playlistRefreshDue() {

@@ -1254,8 +1254,35 @@ static DWORD WINAPI playlist_fetch_thread(void *arg) {
   return 0;
 }
 
+static const char *active_playlist_url(const Settings *st) {
+  const char *url = NULL;
+  if (!st) return NULL;
+  for (int i = 0; i < st->pl_n; i++) {
+    if (st->playlists[i].id[0] && strcmp(st->playlists[i].id, st->active_pl) == 0) {
+      url = st->playlists[i].url;
+      break;
+    }
+  }
+  if (!url && st->pl_n) url = st->playlists[0].url;
+  return url;
+}
+
+int profile_playlist_is_url(const Settings *st) {
+  const char *url = active_playlist_url(st);
+  return url && (istarts(url, "http://") || istarts(url, "https://"));
+}
+
+/* Совпадает с условиями неформенного старта: ссылка есть и пора качать (нет отметки или она старше N ч). */
+int profile_playlist_due(const Settings *st) {
+  if (!st || st->playlist_update_hours <= 0 || !profile_playlist_is_url(st)) return 0;
+  long long span = (long long)st->playlist_update_hours * 3600LL * 1000LL;
+  if (!st->pl_fetched_ms) return 1;
+  return epg_now_ms() - st->pl_fetched_ms >= span;
+}
+
 int profile_playlist_refresh_start(Settings *st, int force) {
-  if (!st || st->playlist_update_hours <= 0) return 0;
+  static long long last_try;
+  if (!st || (!force && st->playlist_update_hours <= 0)) return 0;
   if (InterlockedCompareExchange(&g_pl_busy, 1, 0) != 0) return 0;
   if (!force) {
     long long now = epg_now_ms();
@@ -1264,15 +1291,13 @@ int profile_playlist_refresh_start(Settings *st, int force) {
       InterlockedExchange(&g_pl_busy, 0);
       return 0;
     }
-  }
-  const char *url = NULL;
-  for (int i = 0; i < st->pl_n; i++) {
-    if (st->playlists[i].id[0] && strcmp(st->playlists[i].id, st->active_pl) == 0) {
-      url = st->playlists[i].url;
-      break;
+    /* после неудачи повтор раз в минуту, не чаще */
+    if (last_try && now - last_try < 60LL * 1000LL && now >= last_try) {
+      InterlockedExchange(&g_pl_busy, 0);
+      return 0;
     }
   }
-  if (!url && st->pl_n) url = st->playlists[0].url;
+  const char *url = active_playlist_url(st);
   if (!url || !(istarts(url, "http://") || istarts(url, "https://"))) {
     profile_mark_playlist_fetched(st);
     InterlockedExchange(&g_pl_busy, 0);
@@ -1288,6 +1313,7 @@ int profile_playlist_refresh_start(Settings *st, int force) {
   }
   if (g_pl_th) CloseHandle(g_pl_th);
   g_pl_th = t;
+  last_try = epg_now_ms();
   return 1;
 }
 
