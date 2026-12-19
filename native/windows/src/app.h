@@ -10,7 +10,7 @@
 #include <string.h>
 #include <wchar.h>
 
-#define MIREFIR_VERSION "1.0.30"
+#define MIREFIR_VERSION "1.0.31"
 #define IDI_APP 1
 enum { MAX_URL = 3072, MAX_NAME = 192, MAX_UA = 256, MAX_REF = 512, MAX_FAMILY = 192, MAX_ID = 80, MAX_TVG = 96, MAX_FAV = 512, MAX_FAVKEY = 256, MAX_RECENT = 10, MAX_CATCHUP = 32, MAX_CATCHUP_SRC = 768, MAX_SAVED = 32, MAX_PIN = 8, MAX_KEY = 24, MAX_PATHU = 512, MAX_HIDDEN = 64 };
 
@@ -143,6 +143,8 @@ int json_array_each(const char *v, void (*cb)(const char *item, void *u), void *
 int json_parse_string(const char *quoted, char *out, int max);
 
 void profile_dirs(wchar_t *native_dir, wchar_t *live_dir, int max);
+void jrnl_init(void);
+void jrnl_w(const char *tag, const char *fmt, ...);
 int profile_load(Settings *st, Playlist *pl);
 void profile_save_session(const Settings *st, int index, const char *name);
 void profile_save_sources(const Settings *st);
@@ -323,6 +325,7 @@ int epg_ready(void);
 int epg_dirty(void);
 void epg_clear_dirty(void);
 long long epg_now_ms(void);
+long long epg_last_ok_ms(void);
 long long epg_day_start(long long ms);
 void epg_local_fields(long long ms, SYSTEMTIME *out);
 int epg_now(int index, char *title, int tmax, char *desc, int dmax, long long *start, long long *end);

@@ -1176,6 +1176,17 @@ static void add_row_i(int id, const wchar_t *title, const wchar_t *val, int idx)
 
 static void add_row(int id, const wchar_t *title, const wchar_t *val) { add_row_i(id, title, val, -1); }
 
+/* «Обновлено дд.мм чч:мм» или «Обновлено ещё не было» */
+static void stamp_hint(wchar_t *out, int max, const char *key, long long ms) {
+  if (ms <= 0) {
+    swprintf(out, max, L"%s %s", i18n(key), i18n("setNeverYet"));
+    return;
+  }
+  SYSTEMTIME t;
+  epg_local_fields(ms, &t);
+  swprintf(out, max, L"%s %02d.%02d %02d:%02d", i18n(key), (int)t.wDay, (int)t.wMonth, (int)t.wHour, (int)t.wMinute);
+}
+
 static const wchar_t *onoff(int v) { return v ? i18n("on") : i18n("off"); }
 
 static void cycle_str(char *v, int max, const char **opts, int n) {
@@ -1834,8 +1845,10 @@ static void fill_set_rows(void) {
         const wchar_t *sm = strcmp(g_st->channel_sort, "name") == 0 ? i18n("sortName")
                            : strcmp(g_st->channel_sort, "number") == 0 ? i18n("sortNumber")
                                                                       : i18n("sortPlaylist");
-        add_row(SID_REFRESH_PL, i18n("setRefreshPl"),
-                profile_playlist_is_url(g_st) ? i18n("setRefreshPlHint") : i18n("setRefreshPlFile"));
+        wchar_t plh[96];
+        if (profile_playlist_is_url(g_st)) stamp_hint(plh, 96, "setPlUpdated", g_st->pl_fetched_ms);
+        else wcsncpy(plh, i18n("setRefreshPlFile"), 95), plh[95] = 0;
+        add_row(SID_REFRESH_PL, i18n("setRefreshPl"), plh);
         add_row(SID_PLHOURS, i18n("setInterval"), hrs);
         add_row(SID_UA, i18n("setUa"), ua[0] ? ua : i18n("setPasteBuf"));
         add_row(SID_SORT, i18n("setSort"), sm);
@@ -1899,7 +1912,12 @@ static void fill_set_rows(void) {
         add_row_i(SID_EPG, title, hint, i);
       }
       add_row(SID_ADD_URL, i18n("setAddUrl"), i18n("setAddXmltv"));
-      add_row(SID_LOAD_EPG, i18n("setLoadEpg"), (g_st->epg_n || g_st->epg_url[0]) ? i18n("setLoadEpgHint") : i18n("setNeedEpg"));
+      {
+        wchar_t eph[96];
+        if (g_st->epg_n || g_st->epg_url[0]) stamp_hint(eph, 96, "setEpgUpdated", epg_last_ok_ms());
+        else wcsncpy(eph, i18n("setNeedEpg"), 95), eph[95] = 0;
+        add_row(SID_LOAD_EPG, i18n("setLoadEpg"), eph);
+      }
       {
         wchar_t off[24], days[24], hrs[24];
         swprintf(off, 24, L"%+d %s", g_st->epg_offset_hours, i18n("hoursShort"));

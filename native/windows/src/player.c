@@ -223,15 +223,42 @@ static void apply_aspect(const char *aspect) {
   fit_slot(g_host);
 }
 
+static int g_buf_sec = 15;
+/* сторож зависания: время файла не растёт (live) */
+static LONG g_frz_pos = -1;
+static int g_frz_ms;
+static int g_frz_stage;
+static int g_recover;
+static int g_recover_noted;
+
+/* Старт канала: маленький запас, чтобы картинка пошла быстро. */
+static void buffer_small(void) {
+  send_cmd("{\"command\":[\"set_property\",\"cache-secs\",3]}");
+  send_cmd("{\"command\":[\"set_property\",\"demuxer-readahead-secs\",1.2]}");
+  send_cmd("{\"command\":[\"set_property\",\"demuxer-max-bytes\",8388608]}");
+}
+
+/* После первого кадра: запас из настройки «Буфер» (не меньше 8 с), чтобы переждать обрывы сети. */
+static void buffer_grow(void) {
+  int sec = g_buf_sec < 8 ? 8 : g_buf_sec;
+  long long bytes = (long long)sec * 3LL * 1024 * 1024;
+  if (bytes < 24LL * 1024 * 1024) bytes = 24LL * 1024 * 1024;
+  if (bytes > 160LL * 1024 * 1024) bytes = 160LL * 1024 * 1024;
+  char json[256];
+  snprintf(json, sizeof json, "{\"command\":[\"set_property\",\"cache-secs\",%d]}", sec);
+  send_cmd(json);
+  snprintf(json, sizeof json, "{\"command\":[\"set_property\",\"demuxer-readahead-secs\",%d]}", sec);
+  send_cmd(json);
+  snprintf(json, sizeof json, "{\"command\":[\"set_property\",\"demuxer-max-bytes\",%lld]}", bytes);
+  send_cmd(json);
+}
+
 static void apply_buffer(int sec) {
   if (sec < 3) sec = 3;
   if (sec > 90) sec = 90;
-  char json[256];
-  /* cushion is for stalls, not before the first frame */
-  send_cmd("{\"command\":[\"set_property\",\"cache-secs\",3]}");
-  int ahead = sec >= 30 ? 2 : 1;
-  snprintf(json, sizeof json, "{\"command\":[\"set_property\",\"demuxer-readahead-secs\",%d]}", ahead);
-  send_cmd(json);
+  g_buf_sec = sec;
+  if (g_live && !g_loading) buffer_grow();
+  else buffer_small();
 }
 
 void player_set_volume(int vol, int muted) {
@@ -689,6 +716,10 @@ static int load_url(const Playlist *pl, Settings *st, const char *url) {
   send_cmd("{\"command\":[\"set_property\",\"pause\",false]}");
   send_cmd("{\"command\":[\"set_property\",\"loop-file\",\"no\"]}");
   send_cmd("{\"command\":[\"set_property\",\"loop\",\"no\"]}");
+  /* недоступный сервер не держит канал минутами: эфир 6 с, архив 15 с (общий таймаут подключения и чтения) */
+  send_cmd(g_archive ? "{\"command\":[\"set_property\",\"network-timeout\",15]}"
+                     : "{\"command\":[\"set_property\",\"network-timeout\",6]}");
+  buffer_small();
   json_escape(url, esc_url, sizeof esc_url);
   snprintf(json, sizeof json, "{\"command\":[\"loadfile\",\"%s\",\"replace\"]}", esc_url);
   send_cmd(json);
@@ -707,6 +738,9 @@ static int load_url(const Playlist *pl, Settings *st, const char *url) {
   g_live = 0;
   g_load_ms = 0;
   g_stall_ms = 0;
+  g_frz_pos = -1;
+  g_frz_ms = 0;
+  g_frz_stage = 0;
   g_paused = 0;
   return 1;
 }
@@ -721,6 +755,9 @@ int player_play_at(const Playlist *pl, Settings *st, int index, int start_q) {
   g_archive = 0;
   g_origin_s = g_origin_e = g_play_s = 0;
   const Channel *ch = &pl->items[index];
+  g_recover = 0;
+  g_recover_noted = 0;
+  jrnl_w("play", "zap #%d %s", index, ch->name);
   snprintf(g_ua, MAX_UA, "%s", ch->ua);
   snprintf(g_ref, MAX_REF, "%s", ch->referer);
   if (!g_prefs_on) {
@@ -855,15 +892,28 @@ void player_tick(const Playlist *pl, Settings *st) {
     g_load_ms = 0;
     g_live_tick = GetTickCount();
     g_live_pos0 = InterlockedCompareExchange(&g_file_ms, 0, 0);
+    if (!g_playing_file) {
+      buffer_grow();
+      jrnl_w("play", "first picture %lu ms after start%s", (unsigned long)(GetTickCount() - g_play_tick),
+             g_recover ? " (after recovery)" : "");
+    }
+    g_recover = 0;
+    g_recover_noted = 0;
   }
   if (InterlockedExchange(&g_evt_error, 0)) {
+    jrnl_w("play", "stream error, url %d of %d", g_url_i + 1, g_url_n);
     if (g_multiview && g_url_n > 0) load_url(pl, st, g_urls[g_url_i < g_url_n ? g_url_i : 0]);
     else try_next(pl, st);
     return;
   }
   if (g_loading) {
     g_load_ms += 400;
+    if (g_recover && !g_recover_noted && g_load_ms >= 4000) {
+      g_recover_noted = 1;
+      player_show_text(i18n_u("netRetry"), 3000);
+    }
     if (g_load_ms >= 12000) {
+      jrnl_w("play", "no picture 12 s after start, reloading");
       if (g_multiview && g_url_n > 0) load_url(pl, st, g_urls[g_url_i < g_url_n ? g_url_i : 0]);
       else try_next(pl, st);
     }
@@ -879,7 +929,38 @@ void player_tick(const Playlist *pl, Settings *st) {
     }
     if (g_stall_ms >= 8000) {
       g_stall_ms = 0;
+      jrnl_w("play", "idle 8 s, reloading");
       if (g_url_n > 0) load_url(pl, st, g_urls[g_url_i]);
+    }
+  }
+  /* картинка встала: время файла не растёт. 2 с — в журнал, 5 с — тихая заметка, 12 с — заново открыть поток
+     (дальше повтор каждые 12 с через счётчик загрузки). Архив не трогаем: перезагрузка сбросила бы место. */
+  if (g_live && !g_playing_file && !g_paused && !g_archive && !g_multiview && !g_loading) {
+    LONG pos = InterlockedCompareExchange(&g_file_ms, 0, 0);
+    if (pos < 150) {
+      g_frz_pos = pos; /* время файла не отдаётся — следить нечем */
+      g_frz_ms = 0;
+    } else if (pos != g_frz_pos) {
+      if (g_frz_ms >= 2000) jrnl_w("net", "picture resumed after %d ms", g_frz_ms);
+      g_frz_pos = pos;
+      g_frz_ms = 0;
+      g_frz_stage = 0;
+    } else {
+      g_frz_ms += 400;
+      if (g_frz_ms >= 2000 && g_frz_stage < 1) {
+        g_frz_stage = 1;
+        jrnl_w("net", "picture stuck 2 s, channel %d", g_index);
+      }
+      if (g_frz_ms >= 5000 && g_frz_stage < 2) {
+        g_frz_stage = 2;
+        player_show_text(i18n_u("netRetry"), 3000);
+      }
+      if (g_frz_ms >= 12000 && g_url_n > 0) {
+        jrnl_w("net", "picture stuck 12 s, reopening stream");
+        g_recover = 1;
+        g_recover_noted = 1;
+        load_url(pl, st, g_urls[g_url_i < g_url_n ? g_url_i : 0]);
+      }
     }
   }
 }

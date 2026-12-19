@@ -23,8 +23,14 @@ import androidx.media3.common.VideoSize;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.datasource.DataSource;
 import androidx.media3.datasource.DefaultHttpDataSource;
+import androidx.media3.datasource.HttpDataSource;
 import androidx.media3.datasource.UdpDataSource;
 import androidx.media3.exoplayer.DefaultLoadControl;
+import androidx.media3.exoplayer.analytics.AnalyticsListener;
+import androidx.media3.exoplayer.source.LoadEventInfo;
+import androidx.media3.exoplayer.source.MediaLoadData;
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy;
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy;
 import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.Renderer;
@@ -97,6 +103,11 @@ final class PlayerEngine implements Player.Listener {
   private boolean duckOn;
   private boolean quietReload;
   private boolean sawFrame;
+  private long loadAt;
+  /** Слежение за «картинка стоит»: позиция не растёт, даже если плеер мигает «готов/буферизация». */
+  private long frzPos = -1;
+  private int frzMs, frzGood, frzStage;
+  private boolean frzLogged, frzNoted;
   private boolean ffmpegOnce;
   private boolean useFfmpegVideo;
   private long readyAt;
@@ -151,11 +162,32 @@ final class PlayerEngine implements Player.Listener {
         .build());
     selector = tracks;
     int readMs = st.bufferSec >= 30 ? 2000 : 1000;
-    DefaultLoadControl lc = new FlexLoad(Math.min(800, readMs));
+    /* запас прямого эфира берётся из настройки «Буфер» (не меньше 8 с), память под него ограничена кучей приложения */
+    long capMs = Math.max(8, st.bufferSec) * 1000L;
+    liveCapUs = capMs * 1000L;
+    long bytes = Math.min(64L << 20, Math.max(24L << 20, (capMs / 1000L) * (5L << 19)));
+    bytes = Math.max(16L << 20, Math.min(bytes, Runtime.getRuntime().maxMemory() / 6));
+    DefaultLoadControl lc = new FlexLoad(Math.min(800, readMs), (int) bytes, capMs);
     player = new ExoPlayer.Builder(ctx, rf).setLoadControl(lc).setTrackSelector(tracks).build();
     try { player.setForegroundMode(true); } catch (Exception ignored) {}
     player.setVideoSurfaceView(surface);
     player.addListener(this);
+    player.addAnalyticsListener(new AnalyticsListener() {
+      @Override
+      public void onLoadError(AnalyticsListener.EventTime t, LoadEventInfo info, MediaLoadData data,
+          java.io.IOException error, boolean canceled) {
+        if (canceled) return;
+        lastLoadErrAt = SystemClock.elapsedRealtime();
+        loadErrN++;
+        if (loadErrN <= 20) Jrnl.w("net", "load error #" + loadErrN + " " + error.getClass().getSimpleName() + ": " + error.getMessage());
+      }
+
+      @Override
+      public void onLoadCompleted(AnalyticsListener.EventTime t, LoadEventInfo info, MediaLoadData data) {
+        if (loadErrN > 0) Jrnl.w("net", "load ok after " + loadErrN + " errors");
+        loadErrN = 0;
+      }
+    });
     player.setRepeatMode(Player.REPEAT_MODE_OFF);
     player.setAudioAttributes(new AudioAttributes.Builder()
         .setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(), false);
@@ -173,15 +205,35 @@ final class PlayerEngine implements Player.Listener {
    * чтобы редкая медленная отдача сервера не останавливала картинку. Старт воспроизведения от этого не меняется.
    */
   private final class FlexLoad extends DefaultLoadControl {
-    FlexLoad(int forPlaybackMs) {
-      super(new DefaultAllocator(true, C.DEFAULT_BUFFER_SEGMENT_SIZE), 10000, 30000, forPlaybackMs, 1500,
-          24 * 1024 * 1024, false, 0, false);
+    FlexLoad(int forPlaybackMs, int targetBytes, long capMs) {
+      super(new DefaultAllocator(true, C.DEFAULT_BUFFER_SEGMENT_SIZE), 10000, (int) Math.max(30000L, capMs + 10000L),
+          forPlaybackMs, 1500, targetBytes, false, 0, false);
     }
 
     @Override
     public boolean shouldContinueLoading(androidx.media3.exoplayer.LoadControl.Parameters p) {
       if (!super.shouldContinueLoading(p)) return false;
-      return longBuffer || p.bufferedDurationUs < 8_000_000L;
+      return longBuffer || p.bufferedDurationUs < liveCapUs;
+    }
+  }
+
+  /** Запас прямого эфира (мкс) — из настройки «Буфер». */
+  private volatile long liveCapUs = 15_000_000L;
+  private volatile long lastLoadErrAt;
+  private volatile int loadErrN;
+
+  /**
+   * Сеть: ошибка загрузки куска/плейлиста повторяется быстро (0,3 → 1,2 с вместо 1…5 с), попыток 12 вместо 3.
+   * Подвисшее соединение к одному из серверов провайдера не должно стоить десятков секунд чёрного экрана.
+   */
+  private static final class FastRetry extends DefaultLoadErrorHandlingPolicy {
+    FastRetry() { super(12); }
+
+    @Override
+    public long getRetryDelayMsFor(LoadErrorHandlingPolicy.LoadErrorInfo info) {
+      long d = super.getRetryDelayMsFor(info);
+      if (d == C.TIME_UNSET || info.exception instanceof HttpDataSource.InvalidResponseCodeException) return d;
+      return Math.min(d, Math.min(300L * Math.max(1, info.errorCount - 1), 1200L));
     }
   }
 
@@ -253,6 +305,8 @@ final class PlayerEngine implements Player.Listener {
     vidW = vidH = 0;
     audioLabel = "";
     resetPictureWatch();
+    resetFreeze();
+    Jrnl.w("play", "zap idx=" + i + " name=" + ch.name);
     loadCurrent();
     if (mvWant <= 1) applyVolume();
     if (changed) note(ch.name, 1600);
@@ -344,7 +398,9 @@ final class PlayerEngine implements Player.Listener {
     MediaItem.Builder itemB = new MediaItem.Builder().setUri(url);
     if (hls) itemB.setLiveConfiguration(new MediaItem.LiveConfiguration.Builder().build());
     MediaItem item = itemB.build();
-    MediaSource src = mediaSource(ds, item, url);
+    MediaSource src = mediaSource(ds, item, url, archive ? null : new FastRetry());
+    loadAt = SystemClock.elapsedRealtime();
+    loadErrN = 0;
     resetTrackChoices();
     player.setRepeatMode(Player.REPEAT_MODE_OFF);
     player.setMediaSource(src, true);
@@ -359,8 +415,10 @@ final class PlayerEngine implements Player.Listener {
     DefaultHttpDataSource.Factory http = new DefaultHttpDataSource.Factory()
         .setUserAgent(userAgent)
         .setAllowCrossProtocolRedirects(true)
-        .setConnectTimeoutMs(8000)
-        .setReadTimeoutMs(15000);
+        /* прямой эфир: на соединение 3 с (потерянный SYN повторится сам через 1–3 с, дальше новая попытка с другого порта);
+           архив отдаётся медленнее — ему прежние 8 и 15 с */
+        .setConnectTimeoutMs(archive ? 8000 : 3000)
+        .setReadTimeoutMs(archive ? 15000 : 10000);
     Map<String, String> props = new HashMap<>();
     if (referer != null && !referer.isEmpty()) props.put("Referer", referer);
     if (!props.isEmpty()) http.setDefaultRequestProperties(props);
@@ -379,14 +437,17 @@ final class PlayerEngine implements Player.Listener {
         | DefaultTsPayloadReaderFactory.FLAG_ENABLE_HDMV_DTS_AUDIO_STREAMS;
   }
 
-  private static MediaSource mediaSource(DataSource.Factory ds, MediaItem item, String url) {
+  private static MediaSource mediaSource(DataSource.Factory ds, MediaItem item, String url, LoadErrorHandlingPolicy policy) {
     if (isHls(url)) {
-      return new HlsMediaSource.Factory(ds)
+      HlsMediaSource.Factory f = new HlsMediaSource.Factory(ds)
           .setAllowChunklessPreparation(false)
-          .setExtractorFactory(new DefaultHlsExtractorFactory(tsFlags(), true))
-          .createMediaSource(item);
+          .setExtractorFactory(new DefaultHlsExtractorFactory(tsFlags(), true));
+      if (policy != null) f.setLoadErrorHandlingPolicy(policy);
+      return f.createMediaSource(item);
     }
-    return new ProgressiveMediaSource.Factory(ds, tsExtractors()).createMediaSource(item);
+    ProgressiveMediaSource.Factory f = new ProgressiveMediaSource.Factory(ds, tsExtractors());
+    if (policy != null) f.setLoadErrorHandlingPolicy(policy);
+    return f.createMediaSource(item);
   }
 
   private void resetPictureWatch() {
@@ -401,6 +462,7 @@ final class PlayerEngine implements Player.Listener {
   private void tryFfmpegVideo() {
     if (ffmpegOnce || archive || playingFile || player == null) return;
     ffmpegOnce = true;
+    Jrnl.w("play", "no picture: software video decoder");
     useFfmpegVideo = true;
     sawFrame = false;
     readyAt = 0;
@@ -435,6 +497,7 @@ final class PlayerEngine implements Player.Listener {
 
   @Override
   public void onRenderedFirstFrame() {
+    if (!sawFrame && loadAt > 0) Jrnl.w("play", "first frame ms=" + (SystemClock.elapsedRealtime() - loadAt));
     sawFrame = true;
   }
 
@@ -525,6 +588,7 @@ final class PlayerEngine implements Player.Listener {
 
   @Override
   public void onPlayerError(PlaybackException error) {
+    Jrnl.w("play", "player error " + error.getErrorCodeName() + " archive=" + archive);
     if (archive) {
       if (!archiveRecover()) archiveUnavailable();
       return;
@@ -674,6 +738,7 @@ final class PlayerEngine implements Player.Listener {
       tryFfmpegVideo();
       return;
     }
+    watchFreeze(state);
     if (loading) {
       stall += 400;
       if (stall >= 12000) {
@@ -696,6 +761,69 @@ final class PlayerEngine implements Player.Listener {
     else stall = 0;
     if (stall >= 8000) {
       stall = 0;
+      loadCurrent();
+    }
+  }
+
+  private void resetFreeze() {
+    frzPos = -1;
+    frzMs = frzGood = frzStage = 0;
+    frzLogged = frzNoted = false;
+  }
+
+  /**
+   * Картинка стоит, если позиция воспроизведения не растёт. Смотрим именно на позицию, а не на флаг «играет»:
+   * при обрыве сети или зависшем декодере плеер мигает «готов/буферизация» и флаг сбрасывал счётчик простоя.
+   * 2 с — запись в журнал; 4 с и ошибки загрузки — тихая надпись; 12 с — повторная подготовка потока
+   * (прыжок на «сейчас», застрявший кусок пропускается); 24 с и дальше — полный перезапуск канала каждые 12 с.
+   */
+  private void watchFreeze(int state) {
+    if (archive || playingFile || player == null || loading || !player.getPlayWhenReady()) {
+      if (!loading) resetFreeze();
+      return;
+    }
+    long pos = player.getCurrentPosition();
+    if (frzPos < 0 || Math.abs(pos - frzPos) >= 150) {
+      frzPos = pos;
+      if (frzMs > 0) {
+        frzGood += 400;
+        if (frzGood >= 1200) {
+          if (frzLogged) Jrnl.w("play", "freeze end ms=" + frzMs + " stage=" + frzStage);
+          resetFreeze();
+          frzPos = pos;
+        }
+      }
+      return;
+    }
+    frzGood = 0;
+    frzMs += 400;
+    long errAge = SystemClock.elapsedRealtime() - lastLoadErrAt;
+    if (frzMs >= 2000 && !frzLogged) {
+      frzLogged = true;
+      Jrnl.w("play", "freeze start state=" + state + " bufMs=" + (player.getTotalBufferedDuration())
+          + " loadErrs=" + loadErrN + (errAge < 10000 ? " net" : ""));
+    }
+    if (frzMs >= 4000 && !frzNoted && loadErrN > 0 && errAge < 10000) {
+      frzNoted = true;
+      note(I18n.t("netRetry"), 4000);
+    }
+    if (frzStage == 0 && frzMs >= 12000) {
+      frzStage = 1;
+      Jrnl.w("play", "freeze 12 s: re-prepare to live edge");
+      try {
+        player.stop();
+        player.seekToDefaultPosition();
+        player.prepare();
+        player.setPlayWhenReady(true);
+        loading = true;
+        stall = 0;
+      } catch (Exception e) {
+        loadCurrent();
+      }
+    } else if (frzStage >= 1 && frzMs >= 24000) {
+      frzStage = 2;
+      frzMs = 12000;
+      Jrnl.w("play", "freeze 24 s: reload channel");
       loadCurrent();
     }
   }
@@ -1107,7 +1235,7 @@ final class PlayerEngine implements Player.Listener {
       String url = u.get(0);
       DataSource.Factory ds = dataFactory(url, ch.ua.isEmpty() ? headerUa() : ch.ua, ch.referer);
       MediaItem item = MediaItem.fromUri(url);
-      MediaSource src = mediaSource(ds, item, url);
+      MediaSource src = mediaSource(ds, item, url, null);
       extra[slot].setMediaSource(src);
       extra[slot].prepare();
       extra[slot].setPlayWhenReady(!duckOn);

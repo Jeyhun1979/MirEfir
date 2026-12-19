@@ -5,6 +5,7 @@
 #include <commdlg.h>
 #include <ctype.h>
 #include <stdio.h>
+#include <stdarg.h>
 
 static const wchar_t kNative[] = L"MirEfir-native";
 static const wchar_t kLive[] = L"MirEfir";
@@ -26,6 +27,65 @@ void profile_dirs(wchar_t *native_dir, wchar_t *live_dir, int max) {
     CreateDirectoryW(native_dir, NULL);
   }
   if (live_dir && max > 0) swprintf(live_dir, max, L"%s\\%s", appdata, kLive);
+}
+
+/* Короткий журнал только для разбора неполадок: journal.log (+ journal.1.log), без ссылок и логинов. */
+#define JRNL_MAX 200000
+static CRITICAL_SECTION g_jr_lock;
+static volatile LONG g_jr_state; /* 0 не готов, 1 готов */
+static wchar_t g_jr_path[MAX_PATH], g_jr_old[MAX_PATH];
+
+void jrnl_init(void) {
+  if (g_jr_state) return;
+  wchar_t dir[MAX_PATH];
+  profile_dirs(dir, NULL, MAX_PATH);
+  swprintf(g_jr_path, MAX_PATH, L"%s\\journal.log", dir);
+  swprintf(g_jr_old, MAX_PATH, L"%s\\journal.1.log", dir);
+  InitializeCriticalSection(&g_jr_lock);
+  g_jr_state = 1;
+}
+
+void jrnl_w(const char *tag, const char *fmt, ...) {
+  if (!g_jr_state) return;
+  char msg[480], clean[480];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(msg, sizeof msg, fmt, ap);
+  va_end(ap);
+  int o = 0;
+  for (int i = 0; msg[i] && o < (int)sizeof clean - 8;) {
+    if (!_strnicmp(msg + i, "http://", 7) || !_strnicmp(msg + i, "https://", 8)) {
+      memcpy(clean + o, "<url>", 5);
+      o += 5;
+      while (msg[i] && msg[i] != ' ' && msg[i] != '\n' && msg[i] != '"') i++;
+    } else {
+      char c = msg[i++];
+      clean[o++] = (c == '\r' || c == '\n') ? ' ' : c;
+    }
+  }
+  clean[o] = 0;
+  SYSTEMTIME t;
+  GetLocalTime(&t);
+  char line[560];
+  int n = snprintf(line, sizeof line, "%02d-%02d %02d:%02d:%02d.%03d %s %s\r\n", t.wDay, t.wMonth, t.wHour,
+                   t.wMinute, t.wSecond, t.wMilliseconds, tag ? tag : "-", clean);
+  if (n <= 0) return;
+  if (n > (int)sizeof line - 1) n = (int)sizeof line - 1;
+  EnterCriticalSection(&g_jr_lock);
+  WIN32_FILE_ATTRIBUTE_DATA fa;
+  if (GetFileAttributesExW(g_jr_path, GetFileExInfoStandard, &fa) && fa.nFileSizeHigh == 0 &&
+      fa.nFileSizeLow >= JRNL_MAX) {
+    DeleteFileW(g_jr_old);
+    MoveFileW(g_jr_path, g_jr_old);
+  }
+  HANDLE h = CreateFileW(g_jr_path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS,
+                         FILE_ATTRIBUTE_NORMAL, NULL);
+  if (h != INVALID_HANDLE_VALUE) {
+    DWORD wr = 0;
+    WriteFile(h, line, (DWORD)n, &wr, NULL);
+    CloseHandle(h);
+  }
+  LeaveCriticalSection(&g_jr_lock);
 }
 
 static void apply_volume(Settings *st, double raw) {
@@ -1248,6 +1308,7 @@ static DWORD WINAPI playlist_fetch_thread(void *arg) {
     playlist_free(&tmp);
     InterlockedExchange(&g_pl_ok, 0);
   }
+  jrnl_w("pl", "playlist refresh ok=%d channels=%d", ok, ok ? tmp.count : 0);
   free(body);
   InterlockedExchange(&g_pl_done, 1);
   InterlockedExchange(&g_pl_busy, 0);

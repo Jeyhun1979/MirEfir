@@ -50,6 +50,8 @@ typedef struct {
   char (*fold_tvg)[FOLD_MAX];
   int head[HCAP];
   int *chain;
+  int slice;
+  unsigned char *touched; /* канал уже очищен от старых передач в [from_ms,to_ms] в этом проходе */
 } Scan;
 
 static EpgNow *g_now;
@@ -69,6 +71,8 @@ static int g_epg_auto = 1;
 static int g_epg_force;
 static volatile int g_busy;
 static long long g_saved_at;
+static unsigned long long g_file_hash; /* хеш последнего принятого файла гида и конец окна, для которого он разобран */
+static long long g_file_wend;
 static long long g_next_try;
 static int g_file_back;
 static int g_file_ahead;
@@ -274,6 +278,8 @@ void epg_stop(void) {
   g_n = 0;
   g_epg_ver = 0;
   g_data_hash = 0;
+  g_file_hash = 0;
+  g_file_wend = 0;
   g_ready = 0;
   g_dirty = 0;
   if (g_lock_on) {
@@ -681,6 +687,22 @@ static void insert_slot(EpgNow *e, const char *title, const char *desc, long lon
   epg_unlock();
 }
 
+/* Первое касание канала в проходе: убираем его старые передачи из окна, новые встают на их место. */
+static void replace_touch(Scan *s, int i) {
+  if (!s->touched || i < 0 || i >= s->pl->count || s->touched[i]) return;
+  s->touched[i] = 1;
+  EpgNow *e = &s->nowv[i];
+  epg_lock();
+  int w = 0;
+  for (int k = 0; k < e->slot_n; k++) {
+    if (e->slots[k].end > s->from_ms && e->slots[k].start < s->to_ms) continue;
+    if (w != k) e->slots[w] = e->slots[k];
+    w++;
+  }
+  e->slot_n = w;
+  epg_unlock();
+}
+
 static void apply_program(Scan *s, const char *epg_id, const char *obj) {
   if (!epg_id || !epg_id[0] || !obj || !s->nowv || s->skip_arr) return;
   long long start = json_long(obj, "start") + s->offset;
@@ -698,6 +720,7 @@ static void apply_program(Scan *s, const char *epg_id, const char *obj) {
     int i = s->bind[b].index;
     if (i < 0 || i >= s->pl->count) continue;
     EpgNow *e = &s->nowv[i];
+    replace_touch(s, i);
     if (live) {
       epg_lock();
       snprintf(e->title, sizeof e->title, "%s", title[0] ? title : "Программа");
@@ -1017,6 +1040,7 @@ static void apply_bound(Scan *s, const char *epg_id, const char *title, const ch
     int i = s->bind[b].index;
     if (i < 0 || i >= s->pl->count) continue;
     EpgNow *e = &s->nowv[i];
+    replace_touch(s, i);
     if (live) {
       epg_lock();
       snprintf(e->title, sizeof e->title, "%s", title && title[0] ? title : "Программа");
@@ -1251,6 +1275,15 @@ static int load_xmltv_url(const char *url, Scan *s) {
   }
   snprintf(g_fetch_base, sizeof g_fetch_base, "%s", tryu);
   const unsigned char *p = (const unsigned char *)raw;
+  unsigned long long fh = 1469598103934665603ULL;
+  for (int k = 0; k < n; k++) fh = (fh ^ p[k]) * 1099511628211ULL;
+  if (s->slice && fh == g_file_hash && s->to_ms == g_file_wend) {
+    /* файл тот же, окно то же: разбирать нечего, гид уже актуален */
+    jrnl_w("epg", "file unchanged, parse skipped (%d bytes)", n);
+    free(raw);
+    return 1;
+  }
+  if (s->touched && s->pl) memset(s->touched, 0, (size_t)s->pl->count);
   int gzip = n >= 3 && p[0] == 0x1f && p[1] == 0x8b;
   if (!gzip && !looks_like_xmltv(p, n)) {
     free(raw);
@@ -1279,6 +1312,9 @@ static int load_xmltv_url(const char *url, Scan *s) {
     scan_clear_binds(s);
     return 0;
   }
+  g_file_hash = fh;
+  g_file_wend = s->to_ms;
+  jrnl_w("epg", "file parsed: %d bytes, %d programmes, slice=%d", n, s->got_prog - before, s->slice);
   return 1;
 }
 
@@ -1451,7 +1487,7 @@ static int native_epg_save(void) {
     if (g_now[i].slot_n > 0 || (g_icon && g_icon[i][0])) nch++;
   }
   ok = ok && fwrite("MEPG", 1, 4, f) == 4;
-  ok = ok && put_u16(f, 3);
+  ok = ok && put_u16(f, 4);
   ok = ok && put_u16(f, 1);
   ok = ok && put_i64(f, now);
   ok = ok && put_i64(f, from);
@@ -1460,6 +1496,8 @@ static int native_epg_save(void) {
   ok = ok && put_u16(f, (unsigned)g_future_days);
   ok = ok && put_u32(f, nch);
   ok = ok && put_u32(f, g_data_hash);
+  ok = ok && put_i64(f, (long long)g_file_hash);
+  ok = ok && put_i64(f, g_file_wend);
   for (int i = 0; i < g_n && ok; i++) {
     EpgNow *e = &g_now[i];
     if (e->slot_n < 1 && !(g_icon && g_icon[i][0])) continue;
@@ -1492,7 +1530,7 @@ static int native_epg_save(void) {
   g_saved_at = now;
   g_file_back = g_past_days;
   g_file_ahead = g_future_days;
-  g_epg_ver = 3;
+  g_epg_ver = 4;
   return 1;
 }
 
@@ -1510,7 +1548,8 @@ static int native_epg_load(void) {
   long long saved = 0, from = 0, to = 0;
   g_epg_ver = 0;
   unsigned hash = 0;
-  if (!get_u16(f, &ver) || (ver != 1 && ver != 2 && ver != 3) || !get_u16(f, &flags)) {
+  long long fhash = 0, fwend = 0;
+  if (!get_u16(f, &ver) || (ver != 1 && ver != 2 && ver != 3 && ver != 4) || !get_u16(f, &flags)) {
     fclose(f);
     return 0;
   }
@@ -1522,7 +1561,11 @@ static int native_epg_load(void) {
     fclose(f);
     return 0;
   }
-  if (ver == 3 && !get_u32(f, &hash)) {
+  if (ver >= 3 && !get_u32(f, &hash)) {
+    fclose(f);
+    return 0;
+  }
+  if (ver >= 4 && (!get_i64(f, &fhash) || !get_i64(f, &fwend))) {
     fclose(f);
     return 0;
   }
@@ -1562,6 +1605,8 @@ static int native_epg_load(void) {
     g_file_ahead = (int)ahead;
     g_epg_ver = (int)ver;
     g_data_hash = hash;
+    g_file_hash = (unsigned long long)fhash;
+    g_file_wend = fwend;
     g_dirty = 1;
   }
   return loaded;
@@ -1604,6 +1649,8 @@ static int native_epg_fresh(void) {
 static int refresh_xmltv(Scan *s) {
   if (!s || g_epg_url_n < 1) return 0;
   player_show_text("Обновляем телепрограмму", 2000);
+  DWORD t0 = GetTickCount();
+  jrnl_w("epg", "refresh start slice=%d window=%lld..%lld", s->slice, s->from_ms / 1000, s->to_ms / 1000);
   int ok = 0;
   for (int i = 0; i < g_epg_url_n && !g_stop; i++) {
     s->got_prog = 0;
@@ -1612,22 +1659,33 @@ static int refresh_xmltv(Scan *s) {
       break;
     }
   }
+  jrnl_w("epg", "refresh %s in %lu ms", ok ? "ok" : "failed", (unsigned long)(GetTickCount() - t0));
   if (!ok) player_show_text("Не удалось обновить телепрограмму", 2500);
   return ok;
 }
 
-static long long coverage_end(void) {
-  long long have = 0;
-  if (!g_now) return 0;
-  epg_lock();
-  for (int i = 0; i < g_n; i++) {
-    EpgNow *e = &g_now[i];
-    if (!e->slots || e->slot_n < 1) continue;
-    long long end = e->slots[e->slot_n - 1].end;
-    if (end > have) have = end;
+long long epg_last_ok_ms(void) { return g_saved_at; }
+
+/* низкий приоритет: разбор гида не должен отнимать процессор у картинки */
+static void epg_low_priority(void) {
+  if (!SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN))
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+}
+
+/* Докачка вперёд: всё от «сейчас − 30 мин» до конца окна (epgDays суток); передачи канала в этом отрезке
+   заменяются новыми, прошлое не трогаем. Не-slice — всё окно. */
+static void scan_set_slice(Scan *s, int slice) {
+  long long day = 24LL * 60 * 60 * 1000;
+  long long today = epg_day_start(s->now);
+  long long win_from = today - (long long)g_past_days * day;
+  long long win_to = today + (long long)(g_future_days + 1) * day;
+  s->slice = slice ? 1 : 0;
+  s->from_ms = win_from;
+  s->to_ms = win_to;
+  if (slice) {
+    s->from_ms = s->now - 30LL * 60LL * 1000LL;
+    if (s->from_ms < win_from) s->from_ms = win_from;
   }
-  epg_unlock();
-  return have;
 }
 
 static void scan_setup(Scan *s, int slice) {
@@ -1636,22 +1694,9 @@ static void scan_setup(Scan *s, int slice) {
   s->nowv = g_now;
   s->now = epg_now_ms();
   s->offset = g_offset;
-  long long day = 24LL * 60 * 60 * 1000;
-  long long today = epg_day_start(s->now);
-  long long win_from = today - (long long)g_past_days * day;
-  long long win_to = today + (long long)(g_future_days + 1) * day;
-  s->from_ms = win_from;
-  s->to_ms = win_to;
-  if (slice) {
-    long long have = coverage_end();
-    if (have < s->now) have = s->now;
-    /* докачка вперёд: от конца имеющегося гида до конца окна (epgDays суток), а не на epgHours часов:
-       иначе программа, включённая раз в день, отставала бы от календаря */
-    s->from_ms = have - 30LL * 60LL * 1000LL;
-    if (s->from_ms < win_from) s->from_ms = win_from;
-    s->to_ms = win_to;
-  }
+  scan_set_slice(s, slice);
   if (!g_pl || g_pl->count < 1) return;
+  s->touched = (unsigned char *)calloc((size_t)g_pl->count, 1);
   s->owned = (int *)malloc((size_t)g_pl->count * sizeof(int));
   s->fold_name = (char (*)[FOLD_MAX])calloc((size_t)g_pl->count, FOLD_MAX);
   s->fold_tvg = (char (*)[FOLD_MAX])calloc((size_t)g_pl->count, FOLD_MAX);
@@ -1699,6 +1744,7 @@ static void scan_free(Scan *s) {
   free(s->fold_name);
   free(s->fold_tvg);
   free(s->owned);
+  free(s->touched);
   free(s->bind);
   free(s->chain);
   free(s);
@@ -1706,7 +1752,7 @@ static void scan_free(Scan *s) {
 
 static DWORD WINAPI epg_thread(void *arg) {
   (void)arg;
-  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+  epg_low_priority();
   g_busy = 1;
   Scan *s = (Scan *)calloc(1, sizeof(Scan));
   if (!s) {
@@ -1724,6 +1770,9 @@ static DWORD WINAPI epg_thread(void *arg) {
   int new_ch = have && g_data_hash != cur_hash;
   int need = g_epg_force || !have || !native_epg_fresh_within(60LL * 60LL * 1000LL) || icon_scan || new_ch;
   if (need && (g_epg_auto || g_epg_force || !have || icon_scan || new_ch)) {
+    /* гид уже есть и набор каналов тот же: докачиваем только «от сейчас вперёд», а не всё окно */
+    if (have && !g_epg_force && !icon_scan && !new_ch && g_file_back == g_past_days && g_file_ahead == g_future_days)
+      scan_set_slice(s, 1);
     int ok = refresh_xmltv(s);
     if (ok) {
       g_data_hash = cur_hash;
@@ -1756,6 +1805,7 @@ static DWORD WINAPI epg_thread(void *arg) {
 
 static DWORD WINAPI epg_update_thread(void *arg) {
   (void)arg;
+  epg_low_priority();
   Scan *s = (Scan *)calloc(1, sizeof(Scan));
   if (!s) {
     g_busy = 0;
@@ -1763,7 +1813,7 @@ static DWORD WINAPI epg_update_thread(void *arg) {
   }
   /* набор каналов изменился: докачка «вперёд» новым каналам не поможет, нужно полное окно */
   unsigned upd_hash = channel_set_hash();
-  scan_setup(s, g_data_hash == upd_hash);
+  scan_setup(s, g_data_hash == upd_hash && g_file_back == g_past_days && g_file_ahead == g_future_days);
   if (s->from_ms >= s->to_ms) {
     epg_prune_window();
     native_epg_save();

@@ -23,6 +23,7 @@ final class Profile {
     app = ctx.getApplicationContext();
     dir = new File(app.getFilesDir(), "profile");
     dir.mkdirs();
+    Jrnl.init(dir);
     load();
   }
 
@@ -425,7 +426,9 @@ final class Profile {
     if (url == null || url.isEmpty()) return false;
     if (!Util.starts(url, "http://") && !Util.starts(url, "https://")) return false;
     lastRefreshAt = System.currentTimeMillis();
-    return fetchPlaylist(url);
+    boolean ok = fetchPlaylist(url);
+    Jrnl.w("pl", "playlist refresh force=" + force + " ok=" + ok);
+    return ok;
   }
 
   /** Активный плейлист — ссылка (его можно перекачать); файл с диска сам не обновляется. */

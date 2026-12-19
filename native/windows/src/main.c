@@ -284,6 +284,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show) {
     return 0;
   }
 
+  jrnl_init();
+  jrnl_w("app", "start");
+
   WNDCLASSW wc;
   memset(&wc, 0, sizeof wc);
   wc.lpfnWndProc = wndProc;

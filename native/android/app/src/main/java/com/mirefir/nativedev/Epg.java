@@ -29,7 +29,7 @@ final class Epg {
   private static final String TAG = "MirEfirEpg";
   private final Profile profile;
   private SQLiteDatabase db;
-  private long lastOk;
+  private volatile long lastOk;
   private long lastFail;
   private long fetchStarted;
   private int fileBack = -1, fileAhead = -1;
@@ -52,8 +52,10 @@ final class Epg {
     try { profile.file("epg.stat").delete(); } catch (Exception ignored) {}
     db.execSQL("CREATE TABLE IF NOT EXISTS p (k TEXT, s INTEGER, e INTEGER, t TEXT, d TEXT)");
     db.execSQL("CREATE TABLE IF NOT EXISTS m (k TEXT PRIMARY KEY, v TEXT)");
-    db.execSQL("CREATE INDEX IF NOT EXISTS i_k ON p(k,s)");
-    try { db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS i_ks ON p(k,s)"); } catch (Exception ignored) {}
+    /* уникальный (k,s) закрывает и поиск по каналу, и замену передачи; отдельный i_k был дублем и удваивал запись */
+    boolean uniq = false;
+    try { db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS i_ks ON p(k,s)"); uniq = true; } catch (Exception ignored) {}
+    if (!uniq) db.execSQL("CREATE INDEX IF NOT EXISTS i_k ON p(k,s)");
     /* UI никогда не ждёт писателя: 5 с busy_timeout замораживало пульт на приставке. */
     try { db.execSQL("PRAGMA busy_timeout=50"); } catch (Exception ignored) {}
     /* гид — перекачиваемый кэш: без fsync на каждый коммит (на приставках с eMMC это минуты) */
@@ -61,7 +63,30 @@ final class Epg {
     db.execSQL("CREATE TABLE IF NOT EXISTS i (k TEXT PRIMARY KEY, u TEXT)");
     loadMeta();
     loadIcons();
+    if (uniq) worker.execute(this::dropDupIndex);
   }
+
+  /** Старые базы: убрать дублирующий индекс i_k (один раз, на рабочем потоке). */
+  private void dropDupIndex() {
+    locking = true;
+    try {
+      boolean has = false;
+      try (Cursor c = db.rawQuery("SELECT 1 FROM sqlite_master WHERE type='index' AND name='i_k'", null)) {
+        has = c.moveToFirst();
+      }
+      if (has) {
+        long t0 = System.currentTimeMillis();
+        db.execSQL("DROP INDEX IF EXISTS i_k");
+        Jrnl.w("epg", "dup index dropped ms=" + (System.currentTimeMillis() - t0));
+      }
+    } catch (Exception ignored) {
+    } finally {
+      locking = false;
+    }
+  }
+
+  /** Время последнего успешного обновления гида (мс), 0 — не было. */
+  long lastOkMs() { return lastOk; }
 
   private void loadIcons() {
     Map<String, String> m = new ConcurrentHashMap<>();
@@ -90,8 +115,12 @@ final class Epg {
   /** Номер «поколения»: ручная загрузка увеличивает его и обрывает текущий разбор. */
   private volatile int gen;
   private volatile int runGen;
+  /** Разбор гида идёт с самым низким приоритетом: эфир (декодер, звук, загрузчик) важнее. */
   private final ExecutorService worker = Executors.newSingleThreadExecutor(r -> {
-    Thread t = new Thread(r, "epg");
+    Thread t = new Thread(() -> {
+      try { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND); } catch (Exception ignored) {}
+      r.run();
+    }, "epg");
     t.setDaemon(true);
     return t;
   });
@@ -239,6 +268,39 @@ final class Epg {
     fileBack = (int) longMeta("back");
     fileAhead = (int) longMeta("ahead");
     dataHash = longMeta("chash");
+    fileHash = strMeta("fhash");
+    fileWend = longMeta("wend");
+  }
+
+  /** Отпечаток последнего разобранного файла гида и граница окна, под которую он разобран. */
+  private String fileHash = "";
+  private long fileWend;
+  private String runFileHash = "";
+  private long runWend;
+
+  private String strMeta(String key) {
+    try (Cursor c = db.rawQuery("SELECT v FROM m WHERE k=?", new String[] {key})) {
+      if (c.moveToFirst()) {
+        String v = c.getString(0);
+        return v == null ? "" : v;
+      }
+    } catch (Exception ignored) {}
+    return "";
+  }
+
+  /** SHA-1 скачанного файла (39 МБ — доли секунды); пусто при ошибке. */
+  private static String sha1(File f) {
+    try (InputStream in = new FileInputStream(f)) {
+      java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-1");
+      byte[] buf = new byte[65536];
+      int n;
+      while ((n = in.read(buf)) > 0) md.update(buf, 0, n);
+      StringBuilder b = new StringBuilder();
+      for (byte x : md.digest()) b.append(String.format(Locale.US, "%02x", x & 0xff));
+      return b.toString();
+    } catch (Exception e) {
+      return "";
+    }
   }
 
   /** Набор каналов, под который гид скачан в последний раз (0 — неизвестно). Новые каналы меняют его и ведут к докачке. */
@@ -268,6 +330,10 @@ final class Epg {
     putMeta("back", "" + pastDays());
     putMeta("ahead", "" + profile.st.epgDays);
     putMeta("chash", "" + runHash);
+    putMeta("fhash", runFileHash);
+    putMeta("wend", "" + runWend);
+    fileHash = runFileHash;
+    fileWend = runWend;
     dataHash = runHash;
     fileBack = pastDays();
     fileAhead = profile.st.epgDays;
@@ -413,6 +479,8 @@ final class Epg {
     if (runHash != dataHash) slice = false;
     List<String> chain = profile.epgChain();
     Log.i(TAG, "refresh start: sources=" + chain.size() + " slice=" + slice);
+    Jrnl.w("epg", "refresh start sources=" + chain.size() + " slice=" + slice);
+    final long tStart = System.currentTimeMillis();
     boolean ok = false;
     int n = 0;
     for (String url : chain) {
@@ -426,7 +494,10 @@ final class Epg {
         break;
       }
     }
-    if (cancelled()) return false;
+    if (cancelled()) {
+      Jrnl.w("epg", "refresh cancelled");
+      return false;
+    }
     if (ok) {
       lastOk = System.currentTimeMillis();
       lastFail = 0;
@@ -436,6 +507,7 @@ final class Epg {
     } else {
       lastFail = System.currentTimeMillis();
     }
+    Jrnl.w("epg", "refresh done ok=" + ok + " total_ms=" + (System.currentTimeMillis() - tStart));
     return ok;
   }
 
@@ -447,30 +519,48 @@ final class Epg {
     fetchBase = url;
     long from = windowStart();
     long to = windowEnd();
-    winFrom = from;
-    winTo = to;
-    replaceMode = !slice;
+    replaceMode = true;
     if (slice) {
-      /* докачка вперёд: от конца имеющегося гида и до конца окна (epgDays суток), а не на epgUpdateHours часов —
-         иначе приставка, включённая раз в день, отставала бы от календаря и гид «таял» к концу недели */
-      long have = coverageEnd();
-      if (have < System.currentTimeMillis()) have = System.currentTimeMillis();
-      from = Math.max(from, have - 30L * 60L * 1000L);
+      /* докачка вперёд: всё от текущего момента до конца окна (epgDays суток). Передачи канала в этом промежутке
+         заменяются целиком: провайдер добавляет программу на дальние дни постепенно и двигает старую, а считать
+         «хвостом» только то, что новее самой дальней передачи, значит оставлять у части каналов дыры */
+      from = Math.max(from, System.currentTimeMillis() - 30L * 60L * 1000L);
       if (from >= to) return true;
     }
+    winFrom = from;
+    winTo = to;
     final long keepFrom = from;
     final long keepTo = to;
     File tmp = profile.file("epg.tmp");
     cleanupTmp();
     try {
-      if (!Http.getFile(url, profile.st.userAgent, tmp, 20000, 32)) return false;
+      long t0 = System.currentTimeMillis();
+      if (!Http.getFile(url, profile.st.userAgent, tmp, 20000, 32)) {
+        Jrnl.w("epg", "download failed ms=" + (System.currentTimeMillis() - t0));
+        return false;
+      }
       if (tmp.length() < 32 || cancelled()) return false;
+      long t1 = System.currentTimeMillis();
+      String fh = sha1(tmp);
+      Jrnl.w("epg", "downloaded bytes=" + tmp.length() + " ms=" + (t1 - t0) + " slice=" + slice);
+      /* тот же файл, что в прошлый раз, под ту же границу окна — разбирать нечего */
+      if (slice && !fh.isEmpty() && fh.equals(fileHash) && to == fileWend) {
+        runFileHash = fh;
+        runWend = to;
+        Jrnl.w("epg", "file unchanged, parse skipped");
+        return true;
+      }
       boolean ok;
       try (InputStream in = new FileInputStream(tmp)) {
         if (looksJson(tmp)) ok = parseJson(tmp, keepFrom, keepTo);
         else ok = parseXml(in, keepFrom, keepTo);
       }
-      if (ok) commitIcons();
+      Jrnl.w("epg", "parsed ok=" + ok + " ms=" + (System.currentTimeMillis() - t1));
+      if (ok) {
+        commitIcons();
+        runFileHash = fh;
+        runWend = to;
+      }
       return ok;
     } catch (Throwable t) {
       Log.w(TAG, "ingest failed: " + t.getClass().getSimpleName());

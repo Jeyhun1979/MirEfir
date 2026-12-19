@@ -4589,6 +4589,11 @@ final class OverlayView extends View {
     return o;
   }
 
+  /** «19.12 12:14» — дата и время последнего обновления в настройках. */
+  private String stamp(long ms) {
+    return new SimpleDateFormat("dd.MM HH:mm", Locale.US).format(new Date(ms));
+  }
+
   private String fmtTime(long ms) {
     return new SimpleDateFormat("HH:mm", Locale.US).format(new Date(ms));
   }
@@ -4622,7 +4627,9 @@ final class OverlayView extends View {
         rows.add(new Row(8, I18n.t("setXtUser"), xtUser.isEmpty() ? I18n.t("xtPaste") : I18n.t("xtSet")));
         rows.add(new Row(9, I18n.t("setXtPass"), xtPass.isEmpty() ? I18n.t("xtPaste") : I18n.t("xtSet")));
         rows.add(new Row(2, I18n.t("setXtAdd"), I18n.t("xtBuild")));
-        rows.add(new Row(19, I18n.t("setRefreshPl"), profile.activeIsUrl() ? I18n.t("setRefreshPlHint") : I18n.t("setRefreshPlFile")));
+        rows.add(new Row(19, I18n.t("setRefreshPl"), profile.activeIsUrl()
+            ? I18n.t("setPlUpdated") + " " + (s.plFetchedMs > 0 ? stamp(s.plFetchedMs) : I18n.t("setNeverYet"))
+            : I18n.t("setRefreshPlFile")));
         rows.add(new Row(3, I18n.t("setInterval"), s.playlistUpdateHours + " " + I18n.t("hoursShort")));
         rows.add(new Row(4, I18n.t("setUa"), s.userAgent));
         rows.add(new Row(5, I18n.t("setSort"), sortLab(s.channelSort)));
@@ -4653,7 +4660,9 @@ final class OverlayView extends View {
           }
         }
         rows.add(new Row(18, I18n.t("setAddUrl"), I18n.t("setNeedEpgPaste")));
-        rows.add(new Row(12, I18n.t("setLoadEpg"), pri == null ? I18n.t("setNeedEpg") : I18n.t("setEpgChain")));
+        long epgAt = epg == null ? 0 : epg.lastOkMs();
+        rows.add(new Row(12, I18n.t("setLoadEpg"), pri == null ? I18n.t("setNeedEpg")
+            : I18n.t("setEpgUpdated") + " " + (epgAt > 0 ? stamp(epgAt) : I18n.t("setNeverYet"))));
         rows.add(new Row(13, I18n.t("setOffset"), offsetLab(s.epgOffsetHours)));
         rows.add(new Row(14, I18n.t("setEpgDays"), s.epgDays + " " + I18n.t("daysShort")));
         rows.add(new Row(15, I18n.t("setEpgAuto"), s.epgAutoUpdate ? I18n.t("on") : I18n.t("off")));

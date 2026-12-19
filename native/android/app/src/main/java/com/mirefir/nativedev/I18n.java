@@ -124,7 +124,10 @@ final class I18n {
     p("setDesc", "Описания передач", "Programme descriptions");
     p("setInterval", "Интервал обновления", "Update interval");
     p("setRefreshPl", "Обновить плейлист", "Update playlist");
-    p("setRefreshPlHint", "скачать заново сейчас", "download again now");
+    p("setPlUpdated", "Обновлено", "Updated");
+    p("setEpgUpdated", "Обновлена", "Updated");
+    p("setNeverYet", "ещё не было", "not yet");
+    p("netRetry", "Нет связи с сервером канала, повторяю…", "No connection to the channel server, retrying…");
     p("setRefreshPlFile", "только для ссылки", "links only");
     p("plRefreshFile", "Плейлист из файла: выберите файл заново", "File playlist: pick the file again");
     p("setEpgAuto", "Автообновление EPG", "Auto-update EPG");
@@ -358,7 +361,6 @@ final class I18n {
     p("epgDone", "Телепрограмма обновлена", "TV guide updated");
     p("voskFail", "Не удалось скачать модель голоса", "Could not download the voice model");
     p("setNeedEpgPaste", "Вставьте ссылку и нажмите ОК", "Paste a URL and press OK");
-    p("setEpgChain", "цепочка источников", "source chain");
     p("epgMakeMain", "Сделать основным", "Make primary");
     p("epgMakeExtra", "Сделать дополнительным", "Make extra");
     p("setSysPip", "Системное окно PiP", "System PiP window");
